@@ -193,7 +193,8 @@
                         Margin="0,0,8,0"
                         Click="BtnCancel_Click" />
 
-                <Button Content="Kilidi Aç"
+                <Button x:Name="btnUnlock"
+                        Content="Kilidi Aç"
                         Style="{StaticResource PrimaryActionButtonStyle}"
                         Height="38"
                         Padding="18,0"

@@ -1001,7 +1001,8 @@
 
                 <!-- Sonuç Tablosu -->
                 <Border Grid.Row="2" Style="{DynamicResource ModernCardStyle}" Padding="0" Margin="0,0,0,14">
-                    <DataGrid ItemsSource="{Binding BulkResults}"
+                    <DataGrid x:Name="dgBulkResults"
+                              ItemsSource="{Binding BulkResults}"
                               AutoGenerateColumns="False"
                               IsReadOnly="True"
                               GridLinesVisibility="Horizontal"

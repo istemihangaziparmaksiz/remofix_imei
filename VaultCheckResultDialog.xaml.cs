@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using System.Windows;
+using ImeiStudio.Models;
 
 namespace ImeiStudio
 {
@@ -10,6 +12,8 @@ namespace ImeiStudio
         public int UnregisteredCount { get; set; }
         public int ClosedCount { get; set; }
         public int ErrorCount { get; set; }
+        public string ScopeSubtitle { get; set; } = "Kontrol edilen IMEI numaralarının güncel durum özeti aşağıdadır.";
+        public List<ImeiRecord> CheckedRecords { get; } = new();
     }
 
     public partial class VaultCheckResultDialog : Window
@@ -24,6 +28,7 @@ namespace ImeiStudio
         {
             InitializeComponent();
 
+            txtResultSubtitle.Text = summary.ScopeSubtitle;
             txtTotalCount.Text = $"{summary.TotalChecked} Adet";
             txtRegisteredCount.Text = $"{summary.RegisteredCount} Adet";
             txtClonedCount.Text = $"{summary.ClonedCount} Adet";

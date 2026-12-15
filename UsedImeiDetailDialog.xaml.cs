@@ -78,9 +78,8 @@ namespace ImeiStudio
 
         private void BtnCopyImei_Click(object sender, RoutedEventArgs e)
         {
-            try
+            if (ImeiStudio.ViewModels.MainViewModel.TrySetClipboardText(_record.Imei))
             {
-                Clipboard.SetText(_record.Imei);
                 if (sender is System.Windows.Controls.Button btn)
                 {
                     string oldText = btn.Content?.ToString() ?? "IMEI Kopyala";
@@ -90,27 +89,21 @@ namespace ImeiStudio
                     timer.Start();
                 }
             }
-            catch { }
         }
 
         private void BtnCopyPairedImei_Click(object sender, RoutedEventArgs e)
         {
-            try
+            if (!string.IsNullOrEmpty(_record.PairedImei) && ImeiStudio.ViewModels.MainViewModel.TrySetClipboardText(_record.PairedImei))
             {
-                if (!string.IsNullOrEmpty(_record.PairedImei))
+                if (sender is System.Windows.Controls.Button btn)
                 {
-                    Clipboard.SetText(_record.PairedImei);
-                    if (sender is System.Windows.Controls.Button btn)
-                    {
-                        string oldText = btn.Content?.ToString() ?? "2. IMEI Kopyala";
-                        btn.Content = "✓ Kopyalandı";
-                        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
-                        timer.Tick += (s, ev) => { btn.Content = oldText; timer.Stop(); };
-                        timer.Start();
-                    }
+                    string oldText = btn.Content?.ToString() ?? "2. IMEI Kopyala";
+                    btn.Content = "✓ Kopyalandı";
+                    var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+                    timer.Tick += (s, ev) => { btn.Content = oldText; timer.Stop(); };
+                    timer.Start();
                 }
             }
-            catch { }
         }
 
         private void BtnCopyAllDetails_Click(object sender, RoutedEventArgs e)
@@ -133,9 +126,8 @@ namespace ImeiStudio
                 sb.AppendLine($"Servis Notu     : {(!string.IsNullOrWhiteSpace(_record.Note) ? _record.Note : "—")}");
                 sb.AppendLine("--------------------------------------------------");
 
-                Clipboard.SetText(sb.ToString());
-
-                if (sender is System.Windows.Controls.Button btn)
+                if (ImeiStudio.ViewModels.MainViewModel.TrySetClipboardText(sb.ToString()) &&
+                    sender is System.Windows.Controls.Button btn)
                 {
                     string oldText = btn.Content?.ToString() ?? "📋 Tüm Bilgileri Kopyala";
                     btn.Content = "✓ Bilgiler Panoya Kopyalandı!";

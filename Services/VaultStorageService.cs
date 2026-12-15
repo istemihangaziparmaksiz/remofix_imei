@@ -12,14 +12,16 @@ namespace ImeiStudio.Services
     /// RemoFix Yerel Güvenli Kasa Depolama Servisi
     /// Dışarıdan herhangi bir veritabanı (SQL Server, MySQL, SQLite vb.) gerektirmeden,
     /// tamamen yerel olarak AES-256-CBC ve HMAC-SHA256 bütünlük doğrulaması ile
-    /// şifreli kayıt tutar. Veriler doğrudan Remofix.exe içinde taşınır.
+    /// şifreli kayıt tutar. PIN tanımlıysa ana kasa verisi v2 formatında kullanıcı PIN'i ile şifrelenir.
     /// </summary>
     public class VaultStorageService
     {
         private static readonly byte[] MagicHeader = Encoding.ASCII.GetBytes("RFVK"); // RemoFix Vault Key
-        private const byte FormatVersion = 1;
+        private const byte FormatVersionV1 = 1; // Master-key encrypted (PIN tanımlı değilken)
+        private const byte FormatVersionV2 = 2; // PIN PBKDF2 + Master pepper encrypted
+        private const int VaultPbkdf2Iterations = 100_000;
 
-        // Dahili türetilmiş 256-bit AES şifreleme ve HMAC anahtarları
+        // Dahili türetilmiş 256-bit AES şifreleme ve HMAC anahtarları (Pepper / v1 anahtarı)
         private static readonly byte[] EncryptionKey = new byte[32]
         {
             0x4B, 0x72, 0x65, 0x6D, 0x6F, 0x46, 0x69, 0x78,
@@ -42,12 +44,15 @@ namespace ImeiStudio.Services
 
         public string VaultFilePath => EmbeddedStorageService.GetExecutablePath();
 
+        public List<ImeiRecord> LoadVault() => LoadVault(out _);
+
         /// <summary>
         /// Kasa kayıtlarını Remofix.exe içerisindeki gömülü şifreli paketten yükler ve çözer.
-        /// Kayıt yoksa veya harici olarak bozulmuş/müdahale edilmişse boş liste döner.
+        /// PIN tanımlıysa ve henüz girilmemişse isLockedByPin = true döner ve mevcut veriyi bozmaz.
         /// </summary>
-        public List<ImeiRecord> LoadVault()
+        public List<ImeiRecord> LoadVault(out bool isLockedByPin)
         {
+            isLockedByPin = false;
             try
             {
                 var pkg = EmbeddedStorageService.LoadPackage();
@@ -68,32 +73,78 @@ namespace ImeiStudio.Services
                 }
 
                 byte version = rawFileBytes[4];
-                if (version != FormatVersion)
+                string? sessionPin = EmbeddedStorageService.CurrentSessionPin;
+                bool hasPin = EmbeddedStorageService.HasPinConfigured();
+
+                // PIN tanımlıysa ve oturum PIN'i henüz girilmediyse v1 de olsa v2 de olsa açma
+                if ((hasPin || version == FormatVersionV2) && string.IsNullOrEmpty(sessionPin))
+                {
+                    isLockedByPin = true;
+                    return new List<ImeiRecord>();
+                }
+
+                byte[] aesKey, hmacKey, iv, fileHmac, cipherBytes, hmacInput;
+
+                if (version == FormatVersionV2)
+                {
+                    // Düzen: Magic(4) + Ver(1) + Salt(16) + IV(16) + HMAC(32) + Cipher(N) = 69 + N
+                    if (rawFileBytes.Length < 85) return new List<ImeiRecord>();
+
+                    byte[] salt = new byte[16];
+                    Buffer.BlockCopy(rawFileBytes, 5, salt, 0, 16);
+
+                    iv = new byte[16];
+                    Buffer.BlockCopy(rawFileBytes, 21, iv, 0, 16);
+
+                    fileHmac = new byte[32];
+                    Buffer.BlockCopy(rawFileBytes, 37, fileHmac, 0, 32);
+
+                    int cipherLength = rawFileBytes.Length - 69;
+                    cipherBytes = new byte[cipherLength];
+                    Buffer.BlockCopy(rawFileBytes, 69, cipherBytes, 0, cipherLength);
+
+                    (aesKey, hmacKey) = DeriveKeysFromPin(sessionPin!, salt);
+
+                    hmacInput = new byte[salt.Length + iv.Length + cipherBytes.Length];
+                    Buffer.BlockCopy(salt, 0, hmacInput, 0, salt.Length);
+                    Buffer.BlockCopy(iv, 0, hmacInput, salt.Length, iv.Length);
+                    Buffer.BlockCopy(cipherBytes, 0, hmacInput, salt.Length + iv.Length, cipherBytes.Length);
+                }
+                else if (version == FormatVersionV1)
+                {
+                    // Düzen: Magic(4) + Ver(1) + IV(16) + HMAC(32) + Cipher(N) = 53 + N
+                    iv = new byte[16];
+                    Buffer.BlockCopy(rawFileBytes, 5, iv, 0, 16);
+
+                    fileHmac = new byte[32];
+                    Buffer.BlockCopy(rawFileBytes, 21, fileHmac, 0, 32);
+
+                    int cipherLength = rawFileBytes.Length - 53;
+                    cipherBytes = new byte[cipherLength];
+                    Buffer.BlockCopy(rawFileBytes, 53, cipherBytes, 0, cipherLength);
+
+                    aesKey = EncryptionKey;
+                    hmacKey = HmacKey;
+
+                    hmacInput = new byte[iv.Length + cipherBytes.Length];
+                    Buffer.BlockCopy(iv, 0, hmacInput, 0, iv.Length);
+                    Buffer.BlockCopy(cipherBytes, 0, hmacInput, iv.Length, cipherBytes.Length);
+                }
+                else
                 {
                     return new List<ImeiRecord>();
                 }
 
-                // 2. IV ve HMAC Ayıklama
-                byte[] iv = new byte[16];
-                Buffer.BlockCopy(rawFileBytes, 5, iv, 0, 16);
-
-                byte[] fileHmac = new byte[32];
-                Buffer.BlockCopy(rawFileBytes, 21, fileHmac, 0, 32);
-
-                int cipherLength = rawFileBytes.Length - 53;
-                byte[] cipherBytes = new byte[cipherLength];
-                Buffer.BlockCopy(rawFileBytes, 53, cipherBytes, 0, cipherLength);
-
                 // 3. HMAC Bütünlük Doğrulaması
-                using (var hmac = new HMACSHA256(HmacKey))
+                using (var hmac = new HMACSHA256(hmacKey))
                 {
-                    byte[] toHash = new byte[iv.Length + cipherBytes.Length];
-                    Buffer.BlockCopy(iv, 0, toHash, 0, iv.Length);
-                    Buffer.BlockCopy(cipherBytes, 0, toHash, iv.Length, cipherBytes.Length);
-                    byte[] computedHmac = hmac.ComputeHash(toHash);
-
+                    byte[] computedHmac = hmac.ComputeHash(hmacInput);
                     if (!CryptographicOperations.FixedTimeEquals(fileHmac, computedHmac))
                     {
+                        if (version == FormatVersionV2)
+                        {
+                            isLockedByPin = true;
+                        }
                         return new List<ImeiRecord>();
                     }
                 }
@@ -102,7 +153,7 @@ namespace ImeiStudio.Services
                 byte[] plainBytes;
                 using (var aes = Aes.Create())
                 {
-                    aes.Key = EncryptionKey;
+                    aes.Key = aesKey;
                     aes.IV = iv;
                     aes.Mode = CipherMode.CBC;
                     aes.Padding = PaddingMode.PKCS7;
@@ -118,8 +169,15 @@ namespace ImeiStudio.Services
                 }
 
                 string json = Encoding.UTF8.GetString(plainBytes);
-                var records = JsonSerializer.Deserialize<List<ImeiRecord>>(json);
-                return records ?? new List<ImeiRecord>();
+                var records = JsonSerializer.Deserialize<List<ImeiRecord>>(json) ?? new List<ImeiRecord>();
+
+                // Eski v1 kasası + aktif PIN varsa otomatik olarak PIN mühürlü v2 formatına yükselt
+                if (version == FormatVersionV1 && hasPin && !string.IsNullOrEmpty(sessionPin))
+                {
+                    SaveVault(records);
+                }
+
+                return records;
             }
             catch
             {
@@ -129,14 +187,43 @@ namespace ImeiStudio.Services
 
         /// <summary>
         /// Kasa kayıtlarını AES-256 ile şifreleyip HMAC bütünlük kodu ekleyerek Remofix.exe içerisine gömer.
+        /// PIN tanımlıysa v2 (PBKDF2-PIN + Master Pepper) formatını kullanır.
         /// </summary>
         public bool SaveVault(IEnumerable<ImeiRecord> records)
         {
             try
             {
+                bool hasPin = EmbeddedStorageService.HasPinConfigured();
+                string? sessionPin = EmbeddedStorageService.CurrentSessionPin;
+
+                // PIN tanımlı olduğu halde oturum PIN'i yoksa şifresiz v1 formatına düşürmeyi reddet
+                if (hasPin && string.IsNullOrEmpty(sessionPin))
+                {
+                    return false;
+                }
+
                 var list = new List<ImeiRecord>(records);
                 string json = JsonSerializer.Serialize(list, new JsonSerializerOptions { WriteIndented = false });
                 byte[] plainBytes = Encoding.UTF8.GetBytes(json);
+
+                bool useV2 = hasPin && !string.IsNullOrEmpty(sessionPin);
+                byte[] salt = Array.Empty<byte>();
+                byte[] aesKey, hmacKey;
+
+                if (useV2)
+                {
+                    salt = new byte[16];
+                    using (var rng = RandomNumberGenerator.Create())
+                    {
+                        rng.GetBytes(salt);
+                    }
+                    (aesKey, hmacKey) = DeriveKeysFromPin(sessionPin!, salt);
+                }
+                else
+                {
+                    aesKey = EncryptionKey;
+                    hmacKey = HmacKey;
+                }
 
                 byte[] iv = new byte[16];
                 using (var rng = RandomNumberGenerator.Create())
@@ -147,7 +234,7 @@ namespace ImeiStudio.Services
                 byte[] cipherBytes;
                 using (var aes = Aes.Create())
                 {
-                    aes.Key = EncryptionKey;
+                    aes.Key = aesKey;
                     aes.IV = iv;
                     aes.Mode = CipherMode.CBC;
                     aes.Padding = PaddingMode.PKCS7;
@@ -164,18 +251,26 @@ namespace ImeiStudio.Services
 
                 // HMAC Hesabı
                 byte[] computedHmac;
-                using (var hmac = new HMACSHA256(HmacKey))
+                using (var hmac = new HMACSHA256(hmacKey))
                 {
-                    byte[] toHash = new byte[iv.Length + cipherBytes.Length];
-                    Buffer.BlockCopy(iv, 0, toHash, 0, iv.Length);
-                    Buffer.BlockCopy(cipherBytes, 0, toHash, iv.Length, cipherBytes.Length);
+                    byte[] toHash = new byte[salt.Length + iv.Length + cipherBytes.Length];
+                    if (salt.Length > 0)
+                    {
+                        Buffer.BlockCopy(salt, 0, toHash, 0, salt.Length);
+                    }
+                    Buffer.BlockCopy(iv, 0, toHash, salt.Length, iv.Length);
+                    Buffer.BlockCopy(cipherBytes, 0, toHash, salt.Length + iv.Length, cipherBytes.Length);
                     computedHmac = hmac.ComputeHash(toHash);
                 }
 
                 // Tam Kasa Paketi
                 using var outStream = new MemoryStream();
                 outStream.Write(MagicHeader, 0, MagicHeader.Length);
-                outStream.WriteByte(FormatVersion);
+                outStream.WriteByte(useV2 ? FormatVersionV2 : FormatVersionV1);
+                if (useV2)
+                {
+                    outStream.Write(salt, 0, salt.Length);
+                }
                 outStream.Write(iv, 0, iv.Length);
                 outStream.Write(computedHmac, 0, computedHmac.Length);
                 outStream.Write(cipherBytes, 0, cipherBytes.Length);
@@ -185,14 +280,36 @@ namespace ImeiStudio.Services
                 // Remofix.exe içine gömülü olarak kaydet
                 var pkg = EmbeddedStorageService.LoadPackage();
                 pkg.VaultData = finalVaultBytes;
-                EmbeddedStorageService.SavePackage(pkg);
-
-                return true;
+                return EmbeddedStorageService.SavePackage(pkg);
             }
             catch
             {
                 return false;
             }
+        }
+
+        private static (byte[] aesKey, byte[] hmacKey) DeriveKeysFromPin(string pin, byte[] salt)
+        {
+            byte[] pinBytes = Encoding.UTF8.GetBytes(pin.Trim());
+            byte[] derived = Rfc2898DeriveBytes.Pbkdf2(
+                pinBytes,
+                salt,
+                VaultPbkdf2Iterations,
+                HashAlgorithmName.SHA256,
+                64);
+
+            byte[] aesKey = new byte[32];
+            byte[] hmacKey = new byte[32];
+            Buffer.BlockCopy(derived, 0, aesKey, 0, 32);
+            Buffer.BlockCopy(derived, 32, hmacKey, 0, 32);
+
+            for (int i = 0; i < 32; i++)
+            {
+                aesKey[i] ^= EncryptionKey[i];
+                hmacKey[i] ^= HmacKey[i];
+            }
+
+            return (aesKey, hmacKey);
         }
     }
 }

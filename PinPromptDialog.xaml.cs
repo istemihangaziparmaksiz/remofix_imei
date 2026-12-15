@@ -9,9 +9,13 @@ namespace ImeiStudio
 {
     public partial class PinPromptDialog : Window
     {
+        private static int _failedAttempts = 0;
+        private static DateTime _lockoutUntilUtc = DateTime.MinValue;
+
         private readonly string _initialSubtitle;
         private readonly bool _forExternalPinPrompt;
         private DispatcherTimer? _countdownTimer;
+        private DispatcherTimer? _lockoutTimer;
         private int _resetStage = 0; // 1 = İlk 10 sn uyarısı, 2 = İkinci 10 sn uyarısı
         private int _remainingSeconds = 10;
 
@@ -41,7 +45,11 @@ namespace ImeiStudio
                 btnForgotPin.Visibility = Visibility.Collapsed;
             }
 
-            Closed += (s, e) => StopCountdownTimer();
+            Closed += (s, e) =>
+            {
+                StopCountdownTimer();
+                StopLockoutTimer();
+            };
 
             if (startInForgotMode)
             {
@@ -49,7 +57,14 @@ namespace ImeiStudio
             }
             else
             {
-                Loaded += (s, e) => pbPin.Focus();
+                Loaded += (s, e) =>
+                {
+                    pbPin.Focus();
+                    if (!_forExternalPinPrompt && DateTime.UtcNow < _lockoutUntilUtc)
+                    {
+                        StartLockoutTimer();
+                    }
+                };
             }
         }
 
@@ -84,8 +99,18 @@ namespace ImeiStudio
                 return;
             }
 
+            if (DateTime.UtcNow < _lockoutUntilUtc)
+            {
+                StartLockoutTimer();
+                return;
+            }
+
             if (EmbeddedStorageService.VerifyPin(input))
             {
+                _failedAttempts = 0;
+                _lockoutUntilUtc = DateTime.MinValue;
+                StopLockoutTimer();
+
                 EmbeddedStorageService.CurrentSessionPin = input;
                 EnteredPin = input;
                 WasPinAndDataReset = false;
@@ -94,10 +119,61 @@ namespace ImeiStudio
             }
             else
             {
-                txtError.Text = "Hatalı PIN kodu girdiniz. Lütfen tekrar deneyin.";
-                txtError.Visibility = Visibility.Visible;
+                _failedAttempts++;
                 pbPin.Password = string.Empty;
+
+                if (_failedAttempts >= 5)
+                {
+                    int lockoutSeconds = Math.Min(60, 5 * (1 << Math.Min(4, _failedAttempts - 5)));
+                    _lockoutUntilUtc = DateTime.UtcNow.AddSeconds(lockoutSeconds);
+                    StartLockoutTimer();
+                }
+                else
+                {
+                    txtError.Text = $"Hatalı PIN kodu girdiniz. Lütfen tekrar deneyin. ({_failedAttempts}/5)";
+                    txtError.Visibility = Visibility.Visible;
+                    pbPin.Focus();
+                }
+            }
+        }
+
+        private void StartLockoutTimer()
+        {
+            StopLockoutTimer();
+            btnUnlock.IsEnabled = false;
+            pbPin.IsEnabled = false;
+            UpdateLockoutMessage();
+
+            _lockoutTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            _lockoutTimer.Tick += (s, e) => UpdateLockoutMessage();
+            _lockoutTimer.Start();
+        }
+
+        private void UpdateLockoutMessage()
+        {
+            TimeSpan remaining = _lockoutUntilUtc - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                StopLockoutTimer();
+                btnUnlock.IsEnabled = true;
+                pbPin.IsEnabled = true;
+                txtError.Text = "Bekleme süresi doldu. PIN kodunuzu tekrar deneyebilirsiniz.";
+                txtError.Visibility = Visibility.Visible;
                 pbPin.Focus();
+                return;
+            }
+
+            int secs = (int)Math.Ceiling(remaining.TotalSeconds);
+            txtError.Text = $"Çok fazla hatalı deneme! Güvenlik nedeniyle {secs} sn bekleyin...";
+            txtError.Visibility = Visibility.Visible;
+        }
+
+        private void StopLockoutTimer()
+        {
+            if (_lockoutTimer != null)
+            {
+                _lockoutTimer.Stop();
+                _lockoutTimer = null;
             }
         }
 

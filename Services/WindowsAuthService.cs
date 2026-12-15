@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Windows;
 using System.Windows.Interop;
@@ -261,12 +262,24 @@ namespace ImeiStudio.Services
                 shortUser = parts[1];
             }
 
-            // Sadece oturum açmış mevcut Windows kullanıcısı veya yönetici doğrulaması kabul edilir
-            if (!string.IsNullOrEmpty(shortUser) &&
-                !shortUser.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase) &&
-                !rawUser.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            // Yalnızca oturum açmış mevcut Windows kullanıcısı veya yerel Administrators üyesi kabul edilir
+            bool IsAllowedIdentity(IntPtr tokenHandle)
             {
-                // Farklı bir kullanıcı seçildiyse yine de doğrulamayı dene
+                try
+                {
+                    using var authIdentity = new WindowsIdentity(tokenHandle);
+                    var currentUser = WindowsIdentity.GetCurrent().User;
+                    if (authIdentity.User != null && currentUser != null && authIdentity.User.Equals(currentUser))
+                    {
+                        return true;
+                    }
+                    var principal = new WindowsPrincipal(authIdentity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+                catch
+                {
+                    return false;
+                }
             }
 
             int[] logonTypes = { LOGON32_LOGON_INTERACTIVE, LOGON32_LOGON_UNLOCK, LOGON32_LOGON_NETWORK };
@@ -284,16 +297,18 @@ namespace ImeiStudio.Services
                 {
                     if (LogonUserW(shortUser, dom, password, logonType, LOGON32_PROVIDER_DEFAULT, out IntPtr token))
                     {
+                        bool allowed = IsAllowedIdentity(token);
                         if (token != IntPtr.Zero) CloseHandle(token);
-                        return true;
+                        if (allowed) return true;
                     }
                 }
 
                 // UPN / tam kullanıcı adıyla dene (Microsoft hesabı vb.)
                 if (LogonUserW(rawUser, null, password, logonType, LOGON32_PROVIDER_DEFAULT, out IntPtr upnToken))
                 {
+                    bool allowed = IsAllowedIdentity(upnToken);
                     if (upnToken != IntPtr.Zero) CloseHandle(upnToken);
-                    return true;
+                    if (allowed) return true;
                 }
             }
 

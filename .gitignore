@@ -21,3 +21,4 @@ Engine/BasitUNLOCK_Server.exe_extracted/
 temp_captchas/
 sample.png
 Engine/test_captcha.png
+OAuthSecrets.local.json

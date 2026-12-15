@@ -53,7 +53,8 @@
                            FontSize="16.5"
                            FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimaryBrush}" />
-                <TextBlock Text="Kullanılabilir kasadaki tüm IMEI numaralarının güncel durum özeti aşağıdadır."
+                <TextBlock x:Name="txtResultSubtitle"
+                           Text="Kontrol edilen IMEI numaralarının güncel durum özeti aşağıdadır."
                            FontSize="12"
                            Foreground="{DynamicResource TextSecondaryBrush}"
                            TextWrapping="Wrap"

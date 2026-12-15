@@ -1,6 +1,8 @@
 using System;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,6 +22,7 @@ namespace ImeiStudio
         private DispatcherTimer? _toastTimer;
         private bool _isVaultUnlockedThisSession = false;
         private string _activePanel = "SingleQuery";
+        private readonly CancellationTokenSource _windowCts = new();
 
         public MainWindow()
         {
@@ -49,8 +52,9 @@ namespace ImeiStudio
             InitializeComponent();
             DataContext = _vm;
 
-            // ViewModel bildirimlerini modern toast ekranına bağla
+            // ViewModel ve Drive hata bildirimlerini modern toast ekranına bağla
             _vm.NotificationRequested += ShowToast;
+            GoogleDriveSyncService.UploadFailed += OnGoogleDriveUploadFailed;
 
             // Tema durumunu başlat ve dinle
             ThemeService.ThemeChanged += UpdateThemeButtonUi;
@@ -67,23 +71,36 @@ namespace ImeiStudio
 
             Loaded += MainWindow_Loaded;
             Closing += MainWindow_Closing;
-            Closed += (s, e) => ImeiStudio.Services.EngineProcessManager.StopEngine();
+            Closed += MainWindow_Closed;
         }
 
-        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        private void MainWindow_Closed(object? sender, EventArgs e)
         {
-            // Açılıştan kısa bir süre sonra günlük kasa kontrolünü başlat (eğer bugün henüz yapılmadıysa)
-            _ = Task.Delay(2500).ContinueWith(_ =>
+            try { _windowCts.Cancel(); } catch { }
+            _windowCts.Dispose();
+            _toastTimer?.Stop();
+
+            ThemeService.ThemeChanged -= UpdateThemeButtonUi;
+            GoogleDriveSyncService.UploadFailed -= OnGoogleDriveUploadFailed;
+            _vm.NotificationRequested -= ShowToast;
+            _vm.Dispose();
+            EngineProcessManager.StopEngine();
+        }
+
+        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        {
+            try
             {
-                Dispatcher.Invoke(async () =>
-                {
-                    try
-                    {
-                        await _vm.StartDailyScanIfNeededAsync();
-                    }
-                    catch { }
-                });
-            });
+                await Task.Delay(2500, _windowCts.Token);
+                await _vm.StartDailyScanIfNeededAsync();
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }
+
+        private void OnGoogleDriveUploadFailed(string error)
+        {
+            ShowToast("Google Drive Yükleme Hatası", $"Yedek yerel olarak kaydedildi ancak buluta yüklenemedi: {error}", ToastType.Warning);
         }
 
         private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -107,14 +124,26 @@ namespace ImeiStudio
                 _vm.StopDailyScan();
                 _vm.StopVaultCheck();
             }
+
+            if (GoogleDriveSyncService.ActiveUploadCount > 0)
+            {
+                try
+                {
+                    GoogleDriveSyncService.WaitForPendingUploadsAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+                }
+                catch { }
+            }
         }
 
         #region Modern Toast Notification System
 
         public void ShowToast(string title, string message, ToastType type = ToastType.Success)
         {
-            Dispatcher.Invoke(() =>
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            try
             {
+                Dispatcher.Invoke(() =>
+                {
                 txtToastTitle.Text = title;
                 txtToastMessage.Text = message;
 
@@ -151,15 +180,17 @@ namespace ImeiStudio
                 toastBorder.BeginAnimation(UIElement.OpacityProperty, fadeIn);
 
                 // Otomatik kapanma zamanlayıcısı (3 saniye)
-                _toastTimer?.Stop();
-                _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
-                _toastTimer.Tick += (s, e) =>
-                {
-                    _toastTimer.Stop();
-                    HideToast();
-                };
-                _toastTimer.Start();
-            });
+                    _toastTimer?.Stop();
+                    _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
+                    _toastTimer.Tick += (s, e) =>
+                    {
+                        _toastTimer.Stop();
+                        HideToast();
+                    };
+                    _toastTimer.Start();
+                });
+            }
+            catch { }
         }
 
         private void HideToast()
@@ -199,7 +230,11 @@ namespace ImeiStudio
         private void Nav_Vault_Click(object sender, RoutedEventArgs e)
         {
             var pkg = EmbeddedStorageService.LoadPackage();
-            if (pkg.PinLockVaultTab && EmbeddedStorageService.HasPinConfigured() && !_isVaultUnlockedThisSession)
+            bool needPrompt = (pkg.PinLockVaultTab || _vm.IsVaultLocked)
+                && EmbeddedStorageService.HasPinConfigured()
+                && !_isVaultUnlockedThisSession;
+
+            if (needPrompt)
             {
                 var pinDlg = new PinPromptDialog(
                     "IMEI Kasası sekmesine erişmek için güvenlik PIN kodunuzu girin.")
@@ -221,6 +256,11 @@ namespace ImeiStudio
                         "Veriler ve PIN Sıfırlandı",
                         "Windows doğrulaması tamamlandı. Tüm kasa verileri ve PIN kilidi kaldırıldı.",
                         ToastType.Warning);
+                }
+                else if (_vm.IsVaultLocked)
+                {
+                    _vm.ReloadVaultAfterUnlock();
+                    _ = _vm.StartDailyScanIfNeededAsync();
                 }
 
                 _isVaultUnlockedThisSession = true;
@@ -283,6 +323,19 @@ namespace ImeiStudio
                 _isVaultUnlockedThisSession = false;
                 UpdatePinStatusBadgeUi();
                 bool hasPin = EmbeddedStorageService.HasPinConfigured();
+                var updatedPkg = EmbeddedStorageService.LoadPackage();
+
+                if (!hasPin && _vm.IsVaultLocked)
+                {
+                    _vm.ReloadVaultAfterUnlock();
+                }
+
+                // PIN tanımlıysa ve Kasa kilidi aktifse, açık kalan kasa sekmesini gizle
+                if (hasPin && updatedPkg.PinLockVaultTab && _activePanel == "Vault")
+                {
+                    ShowPanel("SingleQuery", "Tekli IMEI Sorgulama", "14 haneli IMEI girin; 15. Luhn hanesi otomatik hesaplanıp birleştirilerek sorgulanır.");
+                }
+
                 ShowToast(
                     hasPin ? "PIN Kilidi Güncellendi" : "PIN Kilidi Kaldırıldı",
                     hasPin ? "Güvenlik PIN ayarlarınız şifrelenerek kaydedildi." : "PIN koruması devre dışı bırakıldı.",
@@ -364,27 +417,30 @@ namespace ImeiStudio
 
         private void BtnPasteSingle_Click(object sender, RoutedEventArgs e)
         {
-            if (Clipboard.ContainsText())
+            try
             {
-                string text = Clipboard.GetText().Trim();
-                string digits = Regex.Replace(text, @"\D", "");
-                if (digits.Length >= 14)
+                if (Clipboard.ContainsText())
                 {
-                    _vm.SingleImei14 = digits.Substring(0, 14);
-                }
-                else
-                {
-                    _vm.SingleImei14 = digits;
+                    string text = Clipboard.GetText().Trim();
+                    string digits = Regex.Replace(text, @"\D", "");
+                    _vm.SingleImei14 = digits.Length >= 14 ? digits.Substring(0, 14) : digits;
                 }
             }
+            catch { }
         }
 
         private void BtnCopyImei_Click(object sender, RoutedEventArgs e)
         {
             if (_vm.LastSingleResult != null && !string.IsNullOrEmpty(_vm.LastSingleResult.Imei))
             {
-                Clipboard.SetText(_vm.LastSingleResult.Imei);
-                ShowToast("Panoya Kopyalandı", $"{_vm.LastSingleResult.Imei} IMEI numarası panoya kopyalandı.", ToastType.Info);
+                if (MainViewModel.TrySetClipboardText(_vm.LastSingleResult.Imei))
+                {
+                    ShowToast("Panoya Kopyalandı", $"{_vm.LastSingleResult.Imei} IMEI numarası panoya kopyalandı.", ToastType.Info);
+                }
+                else
+                {
+                    ShowToast("Pano Meşgul", "Pano başka bir uygulama tarafından kullanılıyor. Lütfen tekrar deneyin.", ToastType.Warning);
+                }
             }
         }
 
@@ -454,37 +510,6 @@ namespace ImeiStudio
                 {
                     _vm.GenCount = c;
                 }
-            }
-        }
-
-        private void GenModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (sender is ComboBox cb && cb.SelectedItem is ComboBoxItem item && _vm != null)
-            {
-                _vm.GenMode = item.Tag?.ToString() ?? "sequential";
-            }
-        }
-
-        private void BtnAddTacPreset_Click(object sender, RoutedEventArgs e)
-        {
-            _vm.AddCurrentTacToPresets();
-        }
-
-        private void TacPreset_Select_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.DataContext is TacPreset preset)
-            {
-                _vm.GenPrefix = preset.Prefix;
-                _vm.GenLogMessage = $"'{preset.Name}' modelinin TAC prefix kodu ({preset.Prefix}) yüklendi.";
-                ShowToast("TAC Prefix Seçildi", $"{preset.Name} ({preset.Prefix}) üretim alanına aktarıldı.", ToastType.Info);
-            }
-        }
-
-        private void TacPreset_Delete_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.DataContext is TacPreset preset)
-            {
-                _vm.RemoveTacPreset(preset);
             }
         }
         #endregion
@@ -582,8 +607,14 @@ namespace ImeiStudio
         {
             if (sender is Button btn && btn.DataContext is ImeiRecord rec)
             {
-                Clipboard.SetText(rec.Imei);
-                ShowToast("Panoya Kopyalandı", $"{rec.Imei} IMEI numarası panoya kopyalandı.", ToastType.Info);
+                if (MainViewModel.TrySetClipboardText(rec.Imei))
+                {
+                    ShowToast("Panoya Kopyalandı", $"{rec.Imei} IMEI numarası panoya kopyalandı.", ToastType.Info);
+                }
+                else
+                {
+                    ShowToast("Pano Meşgul", "Pano başka bir uygulama tarafından kullanılıyor. Lütfen tekrar deneyin.", ToastType.Warning);
+                }
             }
         }
 
@@ -719,7 +750,7 @@ namespace ImeiStudio
                 var dlg = new VaultCheckResultDialog(summary) { Owner = this };
                 if (dlg.ShowDialog() == true && dlg.KeepOnlyRegistered)
                 {
-                    int removedCount = _vm.KeepOnlyRegisteredInCurrentTab();
+                    int removedCount = _vm.KeepOnlyRegisteredInCurrentTab(summary.CheckedRecords);
                     ShowToast(
                         "Kasa Temizlendi",
                         $"Kayıt dışı / klonlanmış {removedCount} adet IMEI kasadan kaldırıldı. {summary.RegisteredCount} adet kayıtlı IMEI korundu.",
@@ -766,9 +797,12 @@ namespace ImeiStudio
 
         private void BtnViewClonedRecords_Click(object sender, RoutedEventArgs e)
         {
-            // Kasa sekmesine geç
-            if (rbNavVault != null) rbNavVault.IsChecked = true;
+            // Kasa sekmesine geç (PIN varsa önce doğrulama ister)
             Nav_Vault_Click(sender, e);
+            if (_activePanel != "Vault")
+            {
+                return;
+            }
 
             if (_vm.ClonedDetectedRecords.Count > 0)
             {
@@ -824,6 +858,10 @@ namespace ImeiStudio
                         toggleThumb.HorizontalAlignment = HorizontalAlignment.Left;
                     }
                 }
+
+                dgUsableVault?.Items.Refresh();
+                dgUsedVault?.Items.Refresh();
+                dgBulkResults?.Items.Refresh();
             });
         }
         #endregion

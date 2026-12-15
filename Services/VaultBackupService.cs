@@ -84,7 +84,7 @@ namespace ImeiStudio.Services
                     string dir = BackupDirectory;
                     if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
-                    string timeStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    string timeStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
                     string fileName = $"Remofix_Vault_{tag}_{timeStamp}.rfbak";
                     string fullPath = Path.Combine(dir, fileName);
 
@@ -92,6 +92,12 @@ namespace ImeiStudio.Services
                     string? pinToUse = !string.IsNullOrEmpty(specificPin)
                         ? specificPin
                         : EmbeddedStorageService.CurrentSessionPin;
+
+                    // PIN tanımlıysa ve oturum PIN'i yoksa PIN'siz yedek üretmeyi KESİNLİKLE engelle (güvenlik sızıntısı önlemi)
+                    if (EmbeddedStorageService.HasPinConfigured() && string.IsNullOrEmpty(pinToUse))
+                    {
+                        return null;
+                    }
 
                     byte flag = !string.IsNullOrEmpty(pinToUse) ? (byte)1 : (byte)0;
                     byte[] salt = new byte[16];
@@ -418,6 +424,17 @@ namespace ImeiStudio.Services
                     .ToList();
 
                 foreach (var f in autoFiles)
+                {
+                    try { f.Delete(); } catch { }
+                }
+
+                var startupFiles = Directory.GetFiles(dir, "Remofix_Vault_startup_*.rfbak")
+                    .Select(f => new FileInfo(f))
+                    .OrderByDescending(f => f.LastWriteTime)
+                    .Skip(10)
+                    .ToList();
+
+                foreach (var f in startupFiles)
                 {
                     try { f.Delete(); } catch { }
                 }

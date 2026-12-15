@@ -2,9 +2,11 @@
 import os
 import sys
 import re
+import hmac
 import time
 import random
 import logging
+import threading
 from collections import Counter
 from flask import Flask, request, jsonify
 import requests
@@ -17,6 +19,9 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
 
 EDEVLET_URL = "https://www.turkiye.gov.tr/imei-sorgulama"
 EDEVLET_SUBMIT_URL = "https://www.turkiye.gov.tr/imei-sorgulama?submit"
+
+REMOFIX_API_TOKEN = os.environ.get("REMOFIX_API_TOKEN", "")
+ocr_lock = threading.Lock()
 
 ocr = None
 try:
@@ -32,14 +37,38 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 ]
 
+def tr_lower(text):
+    return (text or "").replace("İ", "i").replace("I", "ı").lower()
+
+def classify_btk_status(durum):
+    """
+    BTK durum metnini öncelik sırasına göre sınıflandırır.
+    Önemli: 'Kopyalanmış/Klon' veya 'Kapatılmış' metinleri içinde 'Kayıtlı' kelimesi geçebileceği için
+    olumsuz ve kritik durumlar KAYITLI kontrolünden ÖNCE denetlenir.
+    """
+    d_lower = tr_lower(durum)
+    if any(w in d_lower for w in ["kopyalan", "klon", "eşleşmeyen", "eslesmeyen"]):
+        return "KOPYALANMIS"
+    if any(w in d_lower for w in ["savcı", "savci", "adli", "çalıntı", "calinti"]):
+        return "SAVCILIK_KAPATILMIS"
+    if any(w in d_lower for w in ["kullanılmadığı", "kullanilmadigi", "kapatılan", "kapatilan", "1 yıl", "7 yıl", "1 yil", "7 yil"]):
+        return "KULLANILMAYAN_KAPATILMIS"
+    if any(w in d_lower for w in ["kayıt dışı", "kayit disi", "kayıtsız", "kayitsiz", "bulunamadı", "bulunamadi", "kayıtlı değil", "kayitli degil"]):
+        return "KAYIT_DISI"
+    if any(w in d_lower for w in ["kayıtlı", "kayitli", "ithalat", "yolcu", "imalat"]):
+        return "KAYITLI"
+    return "KAYIT_DISI"
+
+def _ocr_classify(img_data):
+    with ocr_lock:
+        return ocr.classification(img_data).strip()
+
 def solve_captcha_multipass(img_bytes):
     """
     e-Devlet Captcha Çözücü:
     e-Devlet güvenlik kodları daima 5 haneli (küçük/büyük harf ve rakam) olup,
     üzerinde 1px incelikte mavi/pembe parazit çizgiler bulunur.
-    OpenCV çoklu filtreleme (Median blur, Morfolojik Açma, Kontrast germe, Otsu)
-    uygulanarak gürültü çizgileri temizlenir ve en yüksek güvenilirlikteki 5 haneli
-    tahmin çoğunluk oylaması (majority vote) ile seçilir.
+    OpenCV çoklu filtreleme uygulanarak gürültü çizgileri temizlenir ve çoğunluk oylamasıyla seçilir.
     """
     if not ocr or not img_bytes:
         return ""
@@ -47,13 +76,13 @@ def solve_captcha_multipass(img_bytes):
         nparr = np.frombuffer(img_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is None:
-            raw_pred = ocr.classification(img_bytes).strip()
+            raw_pred = _ocr_classify(img_bytes)
             return "".join(c for c in raw_pred if c.isalnum())
 
         candidates = []
 
         # 0. Ham Görsel
-        c0 = ocr.classification(img_bytes).strip()
+        c0 = _ocr_classify(img_bytes)
         if c0:
             candidates.append(c0)
 
@@ -63,7 +92,7 @@ def solve_captcha_multipass(img_bytes):
         norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
         _, th1 = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, b1 = cv2.imencode(".png", th1)
-        c1 = ocr.classification(b1.tobytes()).strip()
+        c1 = _ocr_classify(b1.tobytes())
         if c1:
             candidates.append(c1)
 
@@ -71,7 +100,7 @@ def solve_captcha_multipass(img_bytes):
         med = cv2.medianBlur(gray, 3)
         _, th2 = cv2.threshold(med, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, b2 = cv2.imencode(".png", th2)
-        c2 = ocr.classification(b2.tobytes()).strip()
+        c2 = _ocr_classify(b2.tobytes())
         if c2:
             candidates.append(c2)
 
@@ -80,7 +109,7 @@ def solve_captcha_multipass(img_bytes):
         morph = cv2.morphologyEx(gray, cv2.MORPH_OPEN, kernel)
         _, th3 = cv2.threshold(morph, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, b3 = cv2.imencode(".png", th3)
-        c3 = ocr.classification(b3.tobytes()).strip()
+        c3 = _ocr_classify(b3.tobytes())
         if c3:
             candidates.append(c3)
 
@@ -88,7 +117,7 @@ def solve_captcha_multipass(img_bytes):
         bi = cv2.bilateralFilter(gray, 5, 50, 50)
         _, th4 = cv2.threshold(bi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, b4 = cv2.imencode(".png", th4)
-        c4 = ocr.classification(b4.tobytes()).strip()
+        c4 = _ocr_classify(b4.tobytes())
         if c4:
             candidates.append(c4)
 
@@ -96,29 +125,27 @@ def solve_captcha_multipass(img_bytes):
         gauss = cv2.GaussianBlur(gray, (3, 3), 0)
         _, th5 = cv2.threshold(gauss, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         _, b5 = cv2.imencode(".png", th5)
-        c5 = ocr.classification(b5.tobytes()).strip()
+        c5 = _ocr_classify(b5.tobytes())
         if c5:
             candidates.append(c5)
 
-        # Sadece alfanümerik karakterleri koru
         cleaned_list = []
         for c in candidates:
             cl = "".join(ch for ch in c if ch.isalnum())
             if cl:
                 cleaned_list.append(cl)
 
-        # e-Devlet captchaları tam 5 karakterdir. 5 karakter olanlara mutlak öncelik ver
         len5 = [c for c in cleaned_list if len(c) == 5]
         if len5:
             counts = Counter(len5)
             winner = counts.most_common(1)[0][0]
-            logging.info(f"Hibrit OCR (5 Hane Çoğunluk Seçimi): {winner} (Adaylar: {candidates})")
+            logging.info(f"Hibrit OCR (5 Hane Çoğunluk Seçimi): {winner}")
             return winner
 
         if cleaned_list:
             counts = Counter(cleaned_list)
             winner = counts.most_common(1)[0][0]
-            logging.info(f"Hibrit OCR (Yedek Seçim): {winner} (Adaylar: {candidates})")
+            logging.info(f"Hibrit OCR (Yedek Seçim): {winner}")
             return winner
 
         return ""
@@ -151,7 +178,6 @@ class BTKQueryEngine:
         return sess
 
     def _get_and_solve_captcha(self, sess, captcha_src):
-        """Captcha görselini indirir; eğer 5 hane çıkmazsa 1 kez yenileyip en iyisini döner"""
         if captcha_src.startswith("/"):
             captcha_src = "https://www.turkiye.gov.tr" + captcha_src
 
@@ -162,7 +188,6 @@ class BTKQueryEngine:
                 code = solve_captcha_multipass(r_img.content)
                 if len(code) == 5:
                     return code
-                # Eğer 5 hane çıkmadıysa, captcha'yı bir kez yenile (fresh request)
                 time.sleep(0.3)
                 r_img2 = sess.get(captcha_src, headers=headers, timeout=10)
                 if r_img2.status_code == 200:
@@ -175,6 +200,19 @@ class BTKQueryEngine:
         except Exception as e:
             logging.error(f"Captcha indirme/çözme hatası: {e}")
         return ""
+
+    def _refresh_form_from_soup(self, sess, soup_res):
+        new_token_el = soup_res.find("input", {"name": "token"})
+        new_captcha_img = soup_res.find("img", {"src": re.compile(r"captcha|guvenlik", re.I)})
+        new_captcha_input = soup_res.find("input", {"name": re.compile(r"chkKayitNo|captcha|guvenlik", re.I)})
+
+        new_token = new_token_el.get("value", "") if new_token_el else None
+        new_field = new_captcha_input.get("name", "chkKayitNo") if new_captcha_input else None
+        new_code = None
+        if new_captcha_img:
+            time.sleep(1.2)
+            new_code = self._get_and_solve_captcha(sess, new_captcha_img.get("src", ""))
+        return new_token, new_field, new_code
 
     def query_imei(self, imei_input):
         clean_imei = re.sub(r"\D", "", str(imei_input))
@@ -189,15 +227,18 @@ class BTKQueryEngine:
             }
 
         logging.info(f"e-Devlet IMEI Canlı Sorgusu Başlatılıyor: {clean_imei}")
+        deadline = time.monotonic() + 60.0
 
         for attempt in range(self.max_retries):
+            if time.monotonic() >= deadline:
+                break
+
             try:
                 sess = self._make_session()
 
-                # 1. Sayfayı aç ve form öğelerini al
                 r_get = sess.get(EDEVLET_URL, timeout=15)
                 if r_get.status_code != 200:
-                    logging.warning(f"GET {r_get.status_code} döndü. 2s beklenip tekrar deneniyor ({attempt + 1}/{self.max_retries})...")
+                    logging.warning(f"GET {r_get.status_code} döndü. Tekrar deneniyor ({attempt + 1}/{self.max_retries})...")
                     time.sleep(2)
                     continue
 
@@ -218,14 +259,14 @@ class BTKQueryEngine:
                         time.sleep(1)
                         continue
 
-                # Oturum İçi Tekrar Döngüsü (Captcha hatalı olursa yeni token ve captcha ile aynı oturumda 3 kez tekrar dener)
                 in_session_tries = 0
                 max_in_session = 3
 
                 while in_session_tries < max_in_session:
+                    if time.monotonic() >= deadline:
+                        break
                     in_session_tries += 1
 
-                    # POST Gönderimi
                     form_data = {
                         "txtImei": clean_imei,
                         "submit": "Sorgula"
@@ -247,24 +288,22 @@ class BTKQueryEngine:
                         break
 
                     resp_text = r_post.text
-                    resp_lower = resp_text.lower()
+                    resp_lower = tr_lower(resp_text)
 
-                    # 1. 'Teknik Aksaklık' Kontrolü (Rate-limiting / Sunucu Blokajı)
                     if any(phrase in resp_lower for phrase in [
                         "teknik aksaklık",
                         "teknik aksaklik",
                         "işleminiz tamamlanamadı",
                         "isleminiz tamamlanamadi"
                     ]):
-                        logging.warning(f"e-Devlet 'Teknik Aksaklık' (Rate-Limit) bildirdi! Oturum sıfırlanıyor ve 4 saniye bekleniyor... ({attempt + 1}/{self.max_retries})")
+                        logging.warning(f"e-Devlet 'Teknik Aksaklık' bildirdi! Oturum sıfırlanıyor... ({attempt + 1}/{self.max_retries})")
                         time.sleep(4.0)
-                        break # İç döngüyü kır, dış döngüde taze oturumla dene
+                        break
 
                     soup_res = BeautifulSoup(resp_text, "html.parser")
                     dt_list = soup_res.find_all("dt")
                     dd_list = soup_res.find_all("dd")
 
-                    # 2. Başarılı Sonuç Tablosu Geldi mi?
                     if dt_list and dd_list:
                         res_dict = {}
                         for dt, dd in zip(dt_list, dd_list):
@@ -277,18 +316,7 @@ class BTKQueryEngine:
                         kaynak = res_dict.get("Kaynak", "e-Devlet / BTK")
 
                         if durum:
-                            d_lower = durum.lower()
-                            cat = "KAYIT_DISI"
-
-                            if any(w in d_lower for w in ["kayıtlı", "kayitli", "ithalat", "yolcu", "imalat"]):
-                                cat = "KAYITLI"
-                            elif any(w in d_lower for w in ["kopyalan", "klon", "eşleşmeyen", "eslesmeyen"]):
-                                cat = "KOPYALANMIS"
-                            elif any(w in d_lower for w in ["savcı", "adli", "çalıntı", "calinti"]):
-                                cat = "SAVCILIK_KAPATILMIS"
-                            elif any(w in d_lower for w in ["kullanılmadığı", "kapatılan", "1 yıl", "7 yıl"]):
-                                cat = "KULLANILMAYAN_KAPATILMIS"
-
+                            cat = classify_btk_status(durum)
                             logging.info(f"Sorgu Başarılı: {clean_imei} -> {durum} [{cat}]")
                             return {
                                 "success": True,
@@ -300,7 +328,6 @@ class BTKQueryEngine:
                                 "sorgu_tarihi": time.strftime("%d.%m.%Y %H:%M:%S")
                             }
 
-                    # 3. 'Hatalı Alan / Güvenlik Kodu' Hatası (Captcha Yanlış Girişi)
                     is_captcha_fail = any(phrase in resp_lower for phrase in [
                         "hatalı alanları düzelterek",
                         "hatali alanlari duzelterek",
@@ -311,35 +338,37 @@ class BTKQueryEngine:
                     ])
 
                     if is_captcha_fail:
-                        # Oturumu kapatmadan yeni token ve yeni captcha görselini alıp tekrar dene!
-                        new_token_el = soup_res.find("input", {"name": "token"})
-                        new_captcha_img = soup_res.find("img", {"src": re.compile(r"captcha|guvenlik", re.I)})
-                        new_captcha_input = soup_res.find("input", {"name": re.compile(r"chkKayitNo|captcha|guvenlik", re.I)})
-
-                        if new_token_el:
-                            token_val = new_token_el.get("value", "")
-                        if new_captcha_input:
-                            captcha_field_name = new_captcha_input.get("name", "chkKayitNo")
-
-                        if new_captcha_img:
-                            logging.warning(f"Captcha eşleşmedi ('Hatalı alan'). Yeni captcha çözülüyor (Oturum içi deneme {in_session_tries}/{max_in_session})...")
-                            time.sleep(1.2)
-                            captcha_code = self._get_and_solve_captcha(sess, new_captcha_img.get("src", ""))
+                        new_token, new_field, new_code = self._refresh_form_from_soup(sess, soup_res)
+                        if new_token is not None:
+                            token_val = new_token
+                        if new_field is not None:
+                            captcha_field_name = new_field
+                        if new_code:
+                            captcha_code = new_code
                             continue
-                        else:
-                            # Captcha görseli yoksa sayfayı tazelemek gerek
-                            break
+                        break
 
-                    # Sonuç ya da bilinen hata yoksa alert div kutusunu tara
                     alert_el = soup_res.find("div", class_=re.compile(r"warning|error|info|result", re.I))
                     if alert_el:
                         msg = alert_el.get_text(strip=True)
-                        if any(w in msg.lower() for w in ["hatalı alan", "yeniden deneyin", "güvenlik kodu"]):
-                            logging.warning(f"Alert kutusunda captcha hatası tespit edildi. Tekrar çözülüyor...")
-                            time.sleep(1.2)
-                            continue
-                        # Gerçek durum metni olabilir
-                        if msg and len(msg) > 5:
+                        msg_lower = tr_lower(msg)
+                        if any(w in msg_lower for w in ["hatalı alan", "yeniden deneyin", "güvenlik kodu"]):
+                            new_token, new_field, new_code = self._refresh_form_from_soup(sess, soup_res)
+                            if new_token is not None:
+                                token_val = new_token
+                            if new_field is not None:
+                                captcha_field_name = new_field
+                            if new_code:
+                                captcha_code = new_code
+                                continue
+                            break
+
+                        # Yalnızca açıkça IMEI kayıt dışı/bulunamadı mesajı ise sonuç say (rastgele bilgilendirme kutularını sayma)
+                        if msg and any(w in msg_lower for w in [
+                            "kayıt bulunamadı", "kayit bulunamadi",
+                            "kayıt dışı", "kayit disi",
+                            "bulunamamıştır", "bulunamamistir"
+                        ]):
                             logging.info(f"Alert kutusu durumu: {msg}")
                             return {
                                 "success": True,
@@ -353,7 +382,6 @@ class BTKQueryEngine:
 
                     time.sleep(1.2)
 
-                # While döngüsü bitti ama sonuç alınamadıysa oturumu kapatıp yeniden başla
                 time.sleep(1.5)
 
             except Exception as e:
@@ -373,6 +401,13 @@ class BTKQueryEngine:
 engine = BTKQueryEngine()
 app = Flask(__name__)
 
+@app.before_request
+def require_session_token():
+    if REMOFIX_API_TOKEN:
+        provided = request.headers.get("X-Remofix-Token", "")
+        if not hmac.compare_digest(provided, REMOFIX_API_TOKEN):
+            return jsonify({"error": "Unauthorized"}), 401
+
 @app.route("/api/query/single", methods=["GET"])
 def api_query_single():
     imei = request.args.get("imei", "")
@@ -384,6 +419,6 @@ def api_health():
     return jsonify({"status": "ok", "ocr_loaded": ocr is not None})
 
 if __name__ == "__main__":
-    port = 5892
+    port = int(os.environ.get("REMOFIX_ENGINE_PORT", "5892"))
     logging.info(f"RemoFix BTK & Hibrit Captcha Motoru {port} portunda başlatılıyor...")
-    app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
+    app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)

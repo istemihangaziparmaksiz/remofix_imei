@@ -16,13 +16,28 @@ using Microsoft.Win32;
 
 namespace ImeiStudio.ViewModels
 {
-    public class MainViewModel : INotifyPropertyChanged
+    public class MainViewModel : INotifyPropertyChanged, IDisposable
     {
+        private bool _disposed = false;
         private readonly ImeiGeneratorService _generatorService = new();
         private readonly VaultStorageService _vaultStorage = new();
         private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(75) };
 
         public event Action<string, string, ToastType>? NotificationRequested;
+
+        public static bool TrySetClipboardText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            try
+            {
+                Clipboard.SetText(text);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public void Notify(string title, string message, ToastType type = ToastType.Info)
         {
@@ -56,11 +71,9 @@ namespace ImeiStudio.ViewModels
         // Generator
         private string _genPrefix = "86945206";
         private int _genCount = 100;
-        private string _genMode = "sequential";
         private string _genLogMessage = "Üretime hazır.";
         private bool _canSendGenToBulk = false;
         private string _generatedBatchText = string.Empty;
-        private string _newTacName = string.Empty;
 
         // Vault state (Usable vs Used) & Check Pause/Cancel
         private string _vaultSubTab = "Usable"; // "Usable" or "Used"
@@ -93,22 +106,25 @@ namespace ImeiStudio.ViewModels
         public ObservableCollection<ImeiRecord> UsableRecords { get; } = new();
         public ObservableCollection<ImeiRecord> UsedRecords { get; } = new();
         public ObservableCollection<ImeiRecord> ClonedDetectedRecords { get; } = new();
-        public ObservableCollection<TacPreset> TacPresets { get; } = new();
+
+        public bool IsVaultLocked { get; private set; }
 
         public MainViewModel()
         {
-            var savedRecords = _vaultStorage.LoadVault();
+            var savedRecords = _vaultStorage.LoadVault(out bool isLockedByPin);
+            IsVaultLocked = isLockedByPin;
             foreach (var r in savedRecords)
             {
                 AllVaultRecords.Add(r);
             }
 
-            // İlk açılışta kasa doluysa otomatik safeguard yedeği al
-            if (AllVaultRecords.Count > 0)
+            // İlk açılışta kasa kilitsiz ve doluysa otomatik safeguard yedeği al (UI thread'inde anlık snapshot al)
+            if (!IsVaultLocked && AllVaultRecords.Count > 0)
             {
+                var startupSnapshot = AllVaultRecords.ToList();
                 _ = Task.Run(() =>
                 {
-                    string? path = VaultBackupService.CreateBackup(AllVaultRecords, "startup");
+                    string? path = VaultBackupService.CreateBackup(startupSnapshot, "startup");
                     if (path != null)
                     {
                         _ = GoogleDriveSyncService.UploadBackupFileAsync(path);
@@ -116,40 +132,34 @@ namespace ImeiStudio.ViewModels
                 });
             }
 
-            LoadTacPresets();
             UpdateStatsAndFilters();
         }
 
-        private void LoadTacPresets()
+        public void ReloadVaultAfterUnlock()
         {
-            var pkg = EmbeddedStorageService.LoadPackage();
-            if (pkg.TacPresets != null && pkg.TacPresets.Count > 0)
-            {
-                foreach (var t in pkg.TacPresets)
-                {
-                    TacPresets.Add(t);
-                }
-            }
-            else
-            {
-                var defaults = new List<TacPreset>
-                {
-                    new TacPreset { Name = "Redmi Note 12 Pro", Prefix = "86945206" },
-                    new TacPreset { Name = "Redmi Note 11", Prefix = "86622806" },
-                    new TacPreset { Name = "Samsung Galaxy S23 Ultra", Prefix = "35419609" },
-                    new TacPreset { Name = "Samsung Galaxy A54 5G", Prefix = "35096348" },
-                    new TacPreset { Name = "iPhone 14 Pro Max", Prefix = "35678911" },
-                    new TacPreset { Name = "Nokia 2G Tuşlu Seri", Prefix = "35824005" }
-                };
-                foreach (var d in defaults) TacPresets.Add(d);
-            }
-        }
+            var savedRecords = _vaultStorage.LoadVault(out bool isLockedByPin);
+            IsVaultLocked = isLockedByPin;
+            if (isLockedByPin) return;
 
-        private void SaveTacPresets()
-        {
-            var pkg = EmbeddedStorageService.LoadPackage();
-            pkg.TacPresets = TacPresets.ToList();
-            EmbeddedStorageService.SavePackage(pkg);
+            AllVaultRecords.Clear();
+            foreach (var r in savedRecords)
+            {
+                AllVaultRecords.Add(r);
+            }
+            UpdateStatsAndFilters();
+
+            if (AllVaultRecords.Count > 0)
+            {
+                var snapshot = AllVaultRecords.ToList();
+                _ = Task.Run(() =>
+                {
+                    string? path = VaultBackupService.CreateBackup(snapshot, "startup");
+                    if (path != null)
+                    {
+                        _ = GoogleDriveSyncService.UploadBackupFileAsync(path);
+                    }
+                });
+            }
         }
 
         #region Properties
@@ -285,22 +295,10 @@ namespace ImeiStudio.ViewModels
             }
         }
 
-        public string NewTacName
-        {
-            get => _newTacName;
-            set { _newTacName = value; OnPropertyChanged(); }
-        }
-
         public int GenCount
         {
             get => _genCount;
             set { _genCount = value; OnPropertyChanged(); }
-        }
-
-        public string GenMode
-        {
-            get => _genMode;
-            set { _genMode = value; OnPropertyChanged(); }
         }
 
         public string GenLogMessage
@@ -352,7 +350,7 @@ namespace ImeiStudio.ViewModels
 
         public string VaultCheckPauseButtonText => _isVaultCheckPaused ? "Devam Et" : "Duraklat";
 
-        public bool CanCheckVault => !_isVaultCheckBusy;
+        public bool CanCheckVault => !_isVaultCheckBusy && !_isDailyScanRunning;
 
         public bool IsVaultCheckBarVisible
         {
@@ -375,7 +373,13 @@ namespace ImeiStudio.ViewModels
         public bool IsDailyScanRunning
         {
             get => _isDailyScanRunning;
-            set { _isDailyScanRunning = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsAnyScanRunning)); }
+            set
+            {
+                _isDailyScanRunning = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsAnyScanRunning));
+                OnPropertyChanged(nameof(CanCheckVault));
+            }
         }
 
         public bool IsAnyScanRunning => _isVaultCheckBusy || _isDailyScanRunning;
@@ -466,22 +470,6 @@ namespace ImeiStudio.ViewModels
 
         #region Actions
 
-        private async Task WaitWithPauseAndCancelAsync(int delayMs, Func<bool> isPaused, Func<bool> isCancelled)
-        {
-            int elapsed = 0;
-            while (elapsed < delayMs)
-            {
-                if (isCancelled()) return;
-                while (isPaused() && !isCancelled())
-                {
-                    await Task.Delay(150);
-                }
-                if (isCancelled()) return;
-                await Task.Delay(100);
-                elapsed += 100;
-            }
-        }
-
         public void ToggleBulkPause()
         {
             if (!IsBulkQueryBusy) return;
@@ -565,19 +553,29 @@ namespace ImeiStudio.ViewModels
             var lines = new List<string>();
             var splitLines = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
+            int invalidLuhnCount = 0;
             foreach (var s in splitLines)
             {
                 string clean = Regex.Replace(s, @"\D", "");
                 if (clean.Length == 15)
                 {
-                    lines.Add(clean);
+                    if (LuhnHelper.IsValidImei(clean))
+                        lines.Add(clean);
+                    else
+                        invalidLuhnCount++;
                 }
                 else if (clean.Length > 15)
                 {
                     for (int i = 0; i < clean.Length; i += 15)
                     {
                         if (i + 15 <= clean.Length)
-                            lines.Add(clean.Substring(i, 15));
+                        {
+                            string chunk = clean.Substring(i, 15);
+                            if (LuhnHelper.IsValidImei(chunk))
+                                lines.Add(chunk);
+                            else
+                                invalidLuhnCount++;
+                        }
                     }
                 }
             }
@@ -586,8 +584,16 @@ namespace ImeiStudio.ViewModels
 
             if (!lines.Any())
             {
-                Notify("Eksik Giriş", "Lütfen sorgulanacak geçerli 15 haneli IMEI satırları giriniz.", ToastType.Warning);
+                string msg = invalidLuhnCount > 0
+                    ? $"Girilen {invalidLuhnCount} adet IMEI Luhn kontrolünden geçemediği için atlandı. Lütfen geçerli 15 haneli IMEI giriniz."
+                    : "Lütfen sorgulanacak geçerli 15 haneli IMEI satırları giriniz.";
+                Notify("Eksik / Geçersiz Giriş", msg, ToastType.Warning);
                 return;
+            }
+
+            if (invalidLuhnCount > 0)
+            {
+                Notify("Geçersiz IMEI'ler Atlandı", $"Luhn kontrolü geçersiz olan {invalidLuhnCount} adet IMEI sorgudan hariç tutuldu.", ToastType.Info);
             }
 
             _bulkCts?.Dispose();
@@ -603,7 +609,7 @@ namespace ImeiStudio.ViewModels
             BulkProgressPercentage = 0;
 
             bool stoppedByAutoTarget = false;
-            var semaphore = new SemaphoreSlim(3, 3);
+            using var semaphore = new SemaphoreSlim(3, 3);
             var queueLock = new object();
             int nextIndex = 0;
             var activeTasks = new List<Task>();
@@ -618,7 +624,7 @@ namespace ImeiStudio.ViewModels
 
                 try
                 {
-                    await semaphore.WaitAsync(_bulkCts.Token).ConfigureAwait(false);
+                    await semaphore.WaitAsync(_bulkCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -792,62 +798,27 @@ namespace ImeiStudio.ViewModels
             }
         }
 
-        public void AddCurrentTacToPresets()
-        {
-            string name = (NewTacName ?? "").Trim();
-            string prefix = Regex.Replace(GenPrefix ?? "", @"\D", "");
-
-            if (string.IsNullOrEmpty(name))
-            {
-                Notify("Model Adı Gerekli", "TAC rehberine kaydetmek için lütfen bir model adı yazın (Örn: Redmi Note 11).", ToastType.Warning);
-                return;
-            }
-
-            if (prefix.Length < 6)
-            {
-                Notify("Geçersiz TAC Prefix", "Lütfen en az 6-8 haneli geçerli bir TAC numarası girin.", ToastType.Warning);
-                return;
-            }
-
-            var existing = TacPresets.FirstOrDefault(t => t.Prefix == prefix || string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (existing != null)
-            {
-                existing.Name = name;
-                existing.Prefix = prefix;
-            }
-            else
-            {
-                TacPresets.Insert(0, new TacPreset { Name = name, Prefix = prefix });
-            }
-
-            NewTacName = string.Empty;
-            SaveTacPresets();
-            Notify("TAC Rehberine Eklendi", $"{name} ({prefix}) rehbere kaydedildi.", ToastType.Success);
-        }
-
-        public void RemoveTacPreset(TacPreset preset)
-        {
-            if (preset == null) return;
-            TacPresets.Remove(preset);
-            SaveTacPresets();
-            Notify("Rehberden Silindi", $"{preset.Name} TAC rehberinden kaldırıldı.", ToastType.Info);
-        }
-
         #endregion
 
         #region Vault Management
 
         private void PersistVault(string backupTag = "auto")
         {
-            _vaultStorage.SaveVault(AllVaultRecords);
-            // Akıllı Arka Plan Otomatik Yedekleme: Her kasa değişiminde güvenli .rfbak kopyası oluştur ve Drive'a eşitle
+            bool saved = _vaultStorage.SaveVault(AllVaultRecords);
+            if (!saved)
+            {
+                Notify("Kasa Kaydedilemedi", "Veriler uygulama dosyasına yazılamadı. Dosya salt-okunur veya başka bir işlem tarafından kilitli olabilir.", ToastType.Danger);
+            }
+
+            // Akıllı Arka Plan Otomatik Yedekleme: UI thread'inde snapshot alıp güvenli .rfbak kopyası oluştur
             try
             {
                 if (AllVaultRecords.Count > 0)
                 {
+                    var snapshot = AllVaultRecords.ToList();
                     _ = Task.Run(() =>
                     {
-                        string? path = VaultBackupService.CreateBackup(AllVaultRecords, backupTag);
+                        string? path = VaultBackupService.CreateBackup(snapshot, backupTag);
                         if (path != null)
                         {
                             _ = GoogleDriveSyncService.UploadBackupFileAsync(path);
@@ -976,8 +947,20 @@ namespace ImeiStudio.ViewModels
             return pairedImei;
         }
 
+        private void ClearPartnerPairing(ImeiRecord record)
+        {
+            if (string.IsNullOrWhiteSpace(record.PairedImei)) return;
+            var partner = AllVaultRecords.FirstOrDefault(r => r.Imei == record.PairedImei);
+            if (partner != null)
+            {
+                partner.PairedImei = string.Empty;
+            }
+            record.PairedImei = string.Empty;
+        }
+
         public void DeleteVaultRecord(ImeiRecord record)
         {
+            ClearPartnerPairing(record);
             AllVaultRecords.Remove(record);
             PersistVault();
             UpdateStatsAndFilters();
@@ -1020,8 +1003,14 @@ namespace ImeiStudio.ViewModels
             }
 
             string text = string.Join(Environment.NewLine, selected.Select(r => r.Imei));
-            Clipboard.SetText(text);
-            Notify("Panoya Kopyalandı", $"Seçilen {selected.Count} adet IMEI numarası panoya kopyalandı.", ToastType.Success);
+            if (TrySetClipboardText(text))
+            {
+                Notify("Panoya Kopyalandı", $"Seçilen {selected.Count} adet IMEI numarası panoya kopyalandı.", ToastType.Success);
+            }
+            else
+            {
+                Notify("Pano Meşgul", "Pano başka bir uygulama tarafından kullanılıyor. Lütfen tekrar deneyin.", ToastType.Warning);
+            }
         }
 
         public int DeleteSelectedVaultRecords()
@@ -1029,6 +1018,7 @@ namespace ImeiStudio.ViewModels
             var selected = CurrentTabCollection.Where(r => r.IsSelected).ToList();
             foreach (var item in selected)
             {
+                ClearPartnerPairing(item);
                 AllVaultRecords.Remove(item);
             }
             PersistVault();
@@ -1095,7 +1085,7 @@ namespace ImeiStudio.ViewModels
 
         public async Task<VaultCheckSummary?> ExecuteVaultCheckAsync(Action<ImeiRecord>? onCheckingRecord = null)
         {
-            if (IsVaultCheckBusy)
+            if (IsVaultCheckBusy || IsDailyScanRunning)
                 return null;
 
             bool isUsedTab = _vaultSubTab == "Used";
@@ -1119,14 +1109,18 @@ namespace ImeiStudio.ViewModels
             IsVaultCheckBarVisible = true;
             VaultCheckProgressPercentage = 0;
 
+            string tabTitle = isUsedTab ? "Kullanılanlar" : "Kullanılabilir";
             var summary = new VaultCheckSummary
             {
-                TotalChecked = 0
+                TotalChecked = 0,
+                ScopeSubtitle = selectedList.Count > 0
+                    ? $"{tabTitle} sekmesindeki seçili {targetList.Count} IMEI numarasının güncel durum özeti aşağıdadır."
+                    : $"{tabTitle} sekmesindeki tüm IMEI numaralarının güncel durum özeti aşağıdadır."
             };
 
             try
             {
-                var semaphore = new SemaphoreSlim(3, 3);
+                using var semaphore = new SemaphoreSlim(3, 3);
                 var queueLock = new object();
                 int nextIndex = 0;
                 int processedCount = 0;
@@ -1142,7 +1136,7 @@ namespace ImeiStudio.ViewModels
 
                     try
                     {
-                        await semaphore.WaitAsync(_vaultCheckCts.Token).ConfigureAwait(false);
+                        await semaphore.WaitAsync(_vaultCheckCts.Token);
                     }
                     catch (OperationCanceledException)
                     {
@@ -1201,6 +1195,7 @@ namespace ImeiStudio.ViewModels
                                     lock (queueLock)
                                     {
                                         summary.TotalChecked++;
+                                        summary.CheckedRecords.Add(rec);
                                         string catUpper = (result.Category ?? "").ToUpperInvariant();
                                         if (catUpper == "KAYITLI") summary.RegisteredCount++;
                                         else if (catUpper == "KOPYALANMIS" || catUpper == "KLON") summary.ClonedCount++;
@@ -1314,25 +1309,36 @@ namespace ImeiStudio.ViewModels
             ClonedDetectedRecords.Clear();
         }
 
-        public int KeepOnlyRegisteredInCurrentTab()
+        private static readonly HashSet<string> DefiniteNonRegisteredCategories = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "KOPYALANMIS", "KLON", "KAYIT_DISI", "KAYITSIZ",
+            "SAVCILIK_KAPATILMIS", "CALINTI", "KULLANILMAYAN_KAPATILMIS"
+        };
+
+        public int KeepOnlyRegisteredInCurrentTab(IEnumerable<ImeiRecord>? checkedRecords = null)
         {
             bool isUsedTab = _vaultSubTab == "Used";
-            var nonRegistered = AllVaultRecords
-                .Where(r => r.IsUsed == isUsedTab && !string.Equals(r.Category, "KAYITLI", StringComparison.OrdinalIgnoreCase))
+            HashSet<ImeiRecord>? checkedSet = checkedRecords != null ? new HashSet<ImeiRecord>(checkedRecords) : null;
+
+            var toRemove = AllVaultRecords
+                .Where(r => r.IsUsed == isUsedTab
+                    && (checkedSet == null || checkedSet.Contains(r))
+                    && DefiniteNonRegisteredCategories.Contains(r.Category ?? string.Empty))
                 .ToList();
 
-            foreach (var item in nonRegistered)
+            foreach (var item in toRemove)
             {
+                ClearPartnerPairing(item);
                 AllVaultRecords.Remove(item);
             }
             PersistVault();
             UpdateStatsAndFilters();
-            return nonRegistered.Count;
+            return toRemove.Count;
         }
 
         public async Task StartDailyScanIfNeededAsync()
         {
-            if (AllVaultRecords.Count == 0 || _isDailyScanRunning || _isVaultCheckBusy)
+            if (IsVaultLocked || AllVaultRecords.Count == 0 || _isDailyScanRunning || _isVaultCheckBusy)
                 return;
 
             var pkg = EmbeddedStorageService.LoadPackage();
@@ -1347,7 +1353,7 @@ namespace ImeiStudio.ViewModels
 
         public async Task ExecuteDailyVaultScanAsync()
         {
-            if (_isDailyScanRunning || _isVaultCheckBusy) return;
+            if (IsVaultLocked || _isDailyScanRunning || _isVaultCheckBusy) return;
 
             var targetList = AllVaultRecords.ToList();
             if (targetList.Count == 0) return;
@@ -1365,7 +1371,7 @@ namespace ImeiStudio.ViewModels
 
             try
             {
-                var semaphore = new SemaphoreSlim(3, 3);
+                using var semaphore = new SemaphoreSlim(3, 3);
                 var queueLock = new object();
                 int nextIndex = 0;
                 int processedCount = 0;
@@ -1375,7 +1381,7 @@ namespace ImeiStudio.ViewModels
                 {
                     try
                     {
-                        await semaphore.WaitAsync(_dailyScanCts.Token).ConfigureAwait(false);
+                        await semaphore.WaitAsync(_dailyScanCts.Token);
                     }
                     catch (OperationCanceledException)
                     {
@@ -1493,6 +1499,7 @@ namespace ImeiStudio.ViewModels
 
                     if (detectedClones.Count > 0)
                     {
+                        bool maskCloneDetails = EmbeddedStorageService.HasPinConfigured() && pkg.PinLockVaultTab;
                         Application.Current?.Dispatcher?.Invoke(() =>
                         {
                             ClonedDetectedRecords.Clear();
@@ -1501,9 +1508,16 @@ namespace ImeiStudio.ViewModels
                                 ClonedDetectedRecords.Add(c);
                             }
                             CloneAlertCount = detectedClones.Count;
-                            var first = detectedClones[0];
-                            string customerInfo = !string.IsNullOrWhiteSpace(first.CustomerInfo) ? $" (Müşteri: {first.CustomerInfo})" : "";
-                            CloneAlertDetails = $"{detectedClones.Count} adet IMEI klona düşmüş olarak tespit edildi! İlk kayıt: {first.Imei}{customerInfo}";
+                            if (maskCloneDetails)
+                            {
+                                CloneAlertDetails = $"{detectedClones.Count} adet IMEI klona düşmüş olarak tespit edildi! Detayları görmek için PIN ile kasayı açın.";
+                            }
+                            else
+                            {
+                                var first = detectedClones[0];
+                                string customerInfo = !string.IsNullOrWhiteSpace(first.CustomerInfo) ? $" (Müşteri: {first.CustomerInfo})" : "";
+                                CloneAlertDetails = $"{detectedClones.Count} adet IMEI klona düşmüş olarak tespit edildi! İlk kayıt: {first.Imei}{customerInfo}";
+                            }
                         });
 
                         Notify("⚠️ KLON ALARMI!", $"{detectedClones.Count} adet IMEI numarasının klona düştüğü tespit edildi! Detaylar için uyarı panelini inceleyin.", ToastType.Danger);
@@ -1562,6 +1576,7 @@ namespace ImeiStudio.ViewModels
 
             int addedCount = 0;
             int skippedCount = 0;
+            int invalidLuhnCount = 0;
             bool markAsUsed = VaultSubTab == "Used";
 
             foreach (string filePath in openDialog.FileNames)
@@ -1596,6 +1611,11 @@ namespace ImeiStudio.ViewModels
 
                         if (rawImei.Length == 15)
                         {
+                            if (!LuhnHelper.IsValidImei(rawImei))
+                            {
+                                invalidLuhnCount++;
+                                continue;
+                            }
                             if (AllVaultRecords.Any(r => r.Imei == rawImei))
                             {
                                 skippedCount++;
@@ -1640,6 +1660,11 @@ namespace ImeiStudio.ViewModels
 
                         if (imeiDigits.Length == 15)
                         {
+                            if (!LuhnHelper.IsValidImei(imeiDigits))
+                            {
+                                invalidLuhnCount++;
+                                continue;
+                            }
                             if (AllVaultRecords.Any(r => r.Imei == imeiDigits))
                             {
                                 skippedCount++;
@@ -1670,6 +1695,11 @@ namespace ImeiStudio.ViewModels
                         foreach (Match m in matches15)
                         {
                             string imei15 = m.Value;
+                            if (!LuhnHelper.IsValidImei(imei15))
+                            {
+                                invalidLuhnCount++;
+                                continue;
+                            }
                             if (AllVaultRecords.Any(r => r.Imei == imei15))
                             {
                                 skippedCount++;
@@ -1697,12 +1727,15 @@ namespace ImeiStudio.ViewModels
             {
                 PersistVault();
                 UpdateStatsAndFilters();
-                string skipMsg = skippedCount > 0 ? $" ({skippedCount} mükerrer kayıt atlandı)" : "";
+                var details = new List<string>();
+                if (skippedCount > 0) details.Add($"{skippedCount} mükerrer");
+                if (invalidLuhnCount > 0) details.Add($"{invalidLuhnCount} geçersiz Luhn");
+                string skipMsg = details.Count > 0 ? $" ({string.Join(", ", details)} kayıt atlandı)" : "";
                 Notify("İçe Aktarma Başarılı", $"{addedCount} adet IMEI başarıyla kasaya aktarıldı.{skipMsg}", ToastType.Success);
             }
-            else if (skippedCount > 0)
+            else if (skippedCount > 0 || invalidLuhnCount > 0)
             {
-                Notify("Mükerrer Kayıtlar", $"Dosyadaki {skippedCount} adet IMEI zaten kasada mevcut olduğu için tekrar eklenmedi.", ToastType.Info);
+                Notify("İçe Aktarma Tamamlandı", $"{skippedCount} mükerrer, {invalidLuhnCount} Luhn geçersiz kayıt atlandı.", ToastType.Info);
             }
             else
             {
@@ -1715,8 +1748,13 @@ namespace ImeiStudio.ViewModels
             await EngineProcessManager.EnsureEngineRunningAsync();
             ct.ThrowIfCancellationRequested();
 
-            string url = $"http://127.0.0.1:5892/api/query/single?imei={imei}";
-            var response = await _httpClient.GetAsync(url, ct);
+            if (EngineProcessManager.EnginePort <= 0)
+            {
+                throw new InvalidOperationException("Yerel BTK sorgu motoru (Python) başlatılamadı.");
+            }
+
+            using var req = EngineProcessManager.CreateAuthorizedRequest($"/api/query/single?imei={imei}");
+            var response = await _httpClient.SendAsync(req, ct);
             response.EnsureSuccessStatusCode();
 
             string json = await response.Content.ReadAsStringAsync(ct);
@@ -1740,6 +1778,21 @@ namespace ImeiStudio.ViewModels
         protected void OnPropertyChanged([CallerMemberName] string? propName = null)
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            try { _bulkCts?.Cancel(); } catch { }
+            try { _vaultCheckCts?.Cancel(); } catch { }
+            try { _dailyScanCts?.Cancel(); } catch { }
+
+            _bulkCts?.Dispose();
+            _vaultCheckCts?.Dispose();
+            _dailyScanCts?.Dispose();
+            _httpClient.Dispose();
         }
     }
 }

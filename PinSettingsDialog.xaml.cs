@@ -52,15 +52,29 @@ namespace ImeiStudio
                     txtError.Visibility = Visibility.Visible;
                     return;
                 }
+                EmbeddedStorageService.CurrentSessionPin = pbCurrentPin.Password;
             }
 
             string newPin = (pbNewPin.Password ?? "").Trim();
-            if (string.IsNullOrEmpty(newPin) && !hasExistingPin)
+            if (!hasExistingPin && newPin.Length < 3)
             {
                 txtError.Text = "Lütfen en az 3 karakterli yeni bir PIN veya parola belirleyin.";
                 txtError.Visibility = Visibility.Visible;
                 return;
             }
+
+            if (hasExistingPin && !string.IsNullOrEmpty(newPin) && newPin.Length < 3)
+            {
+                txtError.Text = "Yeni PIN kodu en az 3 karakter olmalıdır.";
+                txtError.Visibility = Visibility.Visible;
+                return;
+            }
+
+            // Kasa verisi varsa PIN değişikliğinden önce mevcut anahtarla çöz
+            var vaultSvc = new VaultStorageService();
+            bool hasVaultData = pkg.VaultData != null && pkg.VaultData.Length > 0;
+            bool lockError = false;
+            var records = hasVaultData ? vaultSvc.LoadVault(out lockError) : new System.Collections.Generic.List<ImeiStudio.Models.ImeiRecord>();
 
             if (!string.IsNullOrEmpty(newPin))
             {
@@ -76,6 +90,11 @@ namespace ImeiStudio
             pkg.PinLockOnStartup = chkLockStartup.IsChecked == true;
             EmbeddedStorageService.SavePackage(pkg);
 
+            if (hasVaultData && !lockError)
+            {
+                vaultSvc.SaveVault(records);
+            }
+
             StatusMessage = "PIN kilidi ve güvenlik tercihleri başarıyla kaydedildi.";
             DialogResult = true;
             Close();
@@ -90,12 +109,23 @@ namespace ImeiStudio
                 return;
             }
 
+            EmbeddedStorageService.CurrentSessionPin = pbCurrentPin.Password;
             var pkg = EmbeddedStorageService.LoadPackage();
+            var vaultSvc = new VaultStorageService();
+            bool hasVaultData = pkg.VaultData != null && pkg.VaultData.Length > 0;
+            bool lockError = false;
+            var records = hasVaultData ? vaultSvc.LoadVault(out lockError) : new System.Collections.Generic.List<ImeiStudio.Models.ImeiRecord>();
+
             pkg.PinHash = null;
             pkg.PinLockOnStartup = false;
             pkg.PinLockVaultTab = false;
             EmbeddedStorageService.CurrentSessionPin = null;
             EmbeddedStorageService.SavePackage(pkg);
+
+            if (hasVaultData && !lockError)
+            {
+                vaultSvc.SaveVault(records);
+            }
 
             StatusMessage = "PIN kilidi tamamen kaldırıldı.";
             DialogResult = true;

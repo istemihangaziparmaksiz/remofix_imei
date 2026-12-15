@@ -52,6 +52,39 @@ namespace ImeiStudio
             }
         }
 
+        public static string? ResolveSafeBackupTargetPath(string targetDir, string? remoteFileName)
+        {
+            if (string.IsNullOrWhiteSpace(targetDir) || string.IsNullOrWhiteSpace(remoteFileName))
+                return null;
+
+            if (remoteFileName.Contains('/') || remoteFileName.Contains('\\') || remoteFileName.Contains(".."))
+                return null;
+
+            string safeName = Path.GetFileName(remoteFileName);
+            foreach (char invalid in Path.GetInvalidFileNameChars())
+            {
+                safeName = safeName.Replace(invalid.ToString(), string.Empty);
+            }
+
+            safeName = safeName.Trim();
+            if (string.IsNullOrWhiteSpace(safeName) ||
+                safeName.Equals(".", StringComparison.Ordinal) ||
+                safeName.Equals("..", StringComparison.Ordinal) ||
+                !safeName.EndsWith(".rfbak", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            string normalizedDir = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string fullTarget = Path.GetFullPath(Path.Combine(normalizedDir, safeName));
+            if (!fullTarget.StartsWith(normalizedDir, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return fullTarget;
+        }
+
         private async void BtnDownloadAndRestore_Click(object sender, RoutedEventArgs e)
         {
             if (dgCloudBackups.SelectedItem is not DriveCloudBackupItem selected) return;
@@ -59,7 +92,16 @@ namespace ImeiStudio
             string targetDir = VaultBackupService.BackupDirectory;
             if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir);
 
-            string targetPath = Path.Combine(targetDir, selected.Name);
+            string? targetPath = ResolveSafeBackupTargetPath(targetDir, selected.Name);
+            if (string.IsNullOrEmpty(targetPath))
+            {
+                MessageBox.Show(
+                    "Seçilen bulut dosyasının adı güvenlik kontrollerinden geçemedi.",
+                    "Geçersiz Dosya Adı",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
 
             btnDownloadAndRestore.IsEnabled = false;
             txtSelectedCloudInfo.Text = "Yedek dosyası Google Drive'dan indiriliyor...";

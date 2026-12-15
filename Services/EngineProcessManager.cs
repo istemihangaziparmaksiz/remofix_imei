@@ -1,8 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ImeiStudio.Services
@@ -11,25 +17,56 @@ namespace ImeiStudio.Services
     {
         private static Process? _engineProcess;
         private static readonly HttpClient _client = new() { Timeout = TimeSpan.FromSeconds(3) };
+        private static readonly SemaphoreSlim _startLock = new(1, 1);
+
+        public static string SessionApiToken { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        public static int EnginePort { get; private set; } = 0;
+        public static string EngineBaseUrl => $"http://127.0.0.1:{EnginePort}";
+
+        private static int AllocateFreeLocalPort()
+        {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            return port;
+        }
+
+        public static HttpRequestMessage CreateAuthorizedRequest(string relativePath)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, EngineBaseUrl + relativePath);
+            req.Headers.Add("X-Remofix-Token", SessionApiToken);
+            return req;
+        }
 
         public static async Task EnsureEngineRunningAsync()
         {
-            // Önce port 5892'de çalışan var mı kontrol et
-            if (await IsEngineHealthyAsync())
+            if (_engineProcess != null && !_engineProcess.HasExited && EnginePort > 0 && await IsEngineHealthyAsync())
             {
                 return;
             }
 
-            // Gömülü kaynaktan Python scriptini oku (diske dosya çıkarmadan bellekte çalıştır)
-            string? pythonScript = GetEmbeddedEngineScript();
-
-            if (!string.IsNullOrEmpty(pythonScript))
+            await _startLock.WaitAsync();
+            try
             {
-                try
+                if (_engineProcess != null && !_engineProcess.HasExited && EnginePort > 0 && await IsEngineHealthyAsync())
                 {
+                    return;
+                }
+
+                // Eski süreç kaldıysa temizle
+                StopEngine();
+
+                string? pythonScript = GetEmbeddedEngineScript();
+                string? pythonExe = FindPythonExecutable();
+
+                if (!string.IsNullOrEmpty(pythonScript) && !string.IsNullOrEmpty(pythonExe))
+                {
+                    EnginePort = AllocateFreeLocalPort();
+
                     var psi = new ProcessStartInfo
                     {
-                        FileName = "python.exe",
+                        FileName = pythonExe,
                         Arguments = "-X utf8 -",
                         UseShellExecute = false,
                         RedirectStandardInput = true,
@@ -37,20 +74,22 @@ namespace ImeiStudio.Services
                         WindowStyle = ProcessWindowStyle.Hidden
                     };
                     psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+                    psi.EnvironmentVariables["REMOFIX_API_TOKEN"] = SessionApiToken;
+                    psi.EnvironmentVariables["REMOFIX_ENGINE_PORT"] = EnginePort.ToString();
 
                     _engineProcess = Process.Start(psi);
                     if (_engineProcess != null)
                     {
-                        using (var writer = new StreamWriter(_engineProcess.StandardInput.BaseStream, Encoding.UTF8))
+                        using (var writer = new StreamWriter(_engineProcess.StandardInput.BaseStream, new UTF8Encoding(false)))
                         {
                             writer.Write(pythonScript);
                             writer.Flush();
                         }
                         _engineProcess.StandardInput.Close();
 
-                        // Motorun ayağa kalkması için bekle
-                        for (int i = 0; i < 20; i++)
+                        for (int i = 0; i < 25; i++)
                         {
+                            if (_engineProcess.HasExited) break;
                             await Task.Delay(400);
                             if (await IsEngineHealthyAsync())
                             {
@@ -59,35 +98,74 @@ namespace ImeiStudio.Services
                         }
                     }
                 }
-                catch { }
             }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"EngineProcessManager Start Error: {ex.Message}");
+            }
+            finally
+            {
+                _startLock.Release();
+            }
+        }
 
-            // Fallback: Kurulu BasitUNLOCK_Server.exe varsa başlat
-            string installedExe = @"C:\Program Files\BasitUNLOCK Query\engine\BasitUNLOCK_Server.exe";
-            if (File.Exists(installedExe))
+        private static string? FindPythonExecutable()
+        {
+            var candidates = new List<string>();
+
+            // 1. Bilinen kullanıcı/sistem Python kurulum dizinleri
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+
+            foreach (string root in new[] { Path.Combine(localAppData, "Programs", "Python"), programFiles })
             {
                 try
                 {
-                    var psi = new ProcessStartInfo
+                    if (Directory.Exists(root))
                     {
-                        FileName = installedExe,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        WindowStyle = ProcessWindowStyle.Hidden
-                    };
-                    _engineProcess = Process.Start(psi);
-
-                    for (int i = 0; i < 15; i++)
-                    {
-                        await Task.Delay(400);
-                        if (await IsEngineHealthyAsync())
+                        foreach (string dir in Directory.GetDirectories(root, "Python*").OrderByDescending(d => d))
                         {
-                            return;
+                            candidates.Add(Path.Combine(dir, "python.exe"));
                         }
                     }
                 }
                 catch { }
             }
+
+            // 2. PATH üzerindeki dizinler (çalışma dizini '.' ve uygulama klasörü hariç)
+            string baseDir = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            string currentDir = Path.GetFullPath(Environment.CurrentDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathEnv))
+            {
+                foreach (string entry in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string trimmed = entry.Trim().Trim('"');
+                    if (string.IsNullOrEmpty(trimmed) || trimmed == ".") continue;
+                    try
+                    {
+                        string fullDir = Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar);
+                        if (string.Equals(fullDir, baseDir, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fullDir, currentDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        candidates.Add(Path.Combine(fullDir, "python.exe"));
+                    }
+                    catch { }
+                }
+            }
+
+            foreach (string exe in candidates)
+            {
+                try
+                {
+                    if (File.Exists(exe)) return exe;
+                }
+                catch { }
+            }
+
+            return null;
         }
 
         private static string? GetEmbeddedEngineScript()
@@ -95,7 +173,7 @@ namespace ImeiStudio.Services
             try
             {
                 var assembly = typeof(EngineProcessManager).Assembly;
-                string? resName = System.Linq.Enumerable.FirstOrDefault(
+                string? resName = Enumerable.FirstOrDefault(
                     assembly.GetManifestResourceNames(),
                     n => n.EndsWith("server_engine.py", StringComparison.OrdinalIgnoreCase));
 
@@ -111,7 +189,6 @@ namespace ImeiStudio.Services
             }
             catch { }
 
-            // Geliştirme ortamı kontrolü
             try
             {
                 string devPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\..\..\Engine\server_engine.py"));
@@ -127,9 +204,11 @@ namespace ImeiStudio.Services
 
         public static async Task<bool> IsEngineHealthyAsync()
         {
+            if (EnginePort <= 0) return false;
             try
             {
-                var res = await _client.GetAsync("http://127.0.0.1:5892/api/health");
+                using var req = CreateAuthorizedRequest("/api/health");
+                var res = await _client.SendAsync(req);
                 return res.IsSuccessStatusCode;
             }
             catch
@@ -142,10 +221,14 @@ namespace ImeiStudio.Services
         {
             try
             {
-                if (_engineProcess != null && !_engineProcess.HasExited)
+                if (_engineProcess != null)
                 {
-                    _engineProcess.Kill(true);
+                    if (!_engineProcess.HasExited)
+                    {
+                        _engineProcess.Kill(true);
+                    }
                     _engineProcess.Dispose();
+                    _engineProcess = null;
                 }
             }
             catch { }

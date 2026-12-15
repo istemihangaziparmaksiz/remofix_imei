@@ -35,19 +35,77 @@ namespace ImeiStudio.Services
         /// </summary>
         public static string? CurrentSessionPin { get; set; }
 
+        private const string PinHashPrefixV1 = "PBKDF2$v1$";
+        private const int PinPbkdf2Iterations = 100_000;
+
         public static string ComputePinHash(string pin)
         {
-            byte[] bytes = Encoding.UTF8.GetBytes("RF_PIN_SALT_2026::" + (pin ?? "").Trim());
-            byte[] hash = SHA256.HashData(bytes);
-            return Convert.ToHexString(hash);
+            byte[] salt = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(salt);
+            }
+
+            byte[] pinBytes = Encoding.UTF8.GetBytes((pin ?? string.Empty).Trim());
+            byte[] hash = Rfc2898DeriveBytes.Pbkdf2(
+                pinBytes,
+                salt,
+                PinPbkdf2Iterations,
+                HashAlgorithmName.SHA256,
+                32);
+
+            return $"{PinHashPrefixV1}{Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
         }
 
         public static bool VerifyPin(string inputPin)
         {
             var pkg = LoadPackage();
             if (string.IsNullOrEmpty(pkg.PinHash)) return true;
-            string computed = ComputePinHash(inputPin);
-            return string.Equals(pkg.PinHash, computed, StringComparison.OrdinalIgnoreCase);
+
+            string trimmedInput = (inputPin ?? string.Empty).Trim();
+
+            // Yeni PBKDF2-SHA256 formatı: PBKDF2$v1$<saltBase64>$<hashBase64>
+            if (pkg.PinHash.StartsWith(PinHashPrefixV1, StringComparison.Ordinal))
+            {
+                try
+                {
+                    string[] parts = pkg.PinHash.Split('$');
+                    if (parts.Length != 4) return false;
+
+                    byte[] salt = Convert.FromBase64String(parts[2]);
+                    byte[] expectedHash = Convert.FromBase64String(parts[3]);
+                    byte[] actualHash = Rfc2898DeriveBytes.Pbkdf2(
+                        Encoding.UTF8.GetBytes(trimmedInput),
+                        salt,
+                        PinPbkdf2Iterations,
+                        HashAlgorithmName.SHA256,
+                        expectedHash.Length);
+
+                    return CryptographicOperations.FixedTimeEquals(expectedHash, actualHash);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            // Eski SHA-256 hex formatıyla geriye uyumluluk; doğrulama başarılı olursa PBKDF2'ye yükselt
+            try
+            {
+                byte[] expectedLegacyHash = Convert.FromHexString(pkg.PinHash);
+                byte[] legacyInputBytes = Encoding.UTF8.GetBytes("RF_PIN_SALT_2026::" + trimmedInput);
+                byte[] actualLegacyHash = SHA256.HashData(legacyInputBytes);
+
+                if (CryptographicOperations.FixedTimeEquals(expectedLegacyHash, actualLegacyHash))
+                {
+                    pkg.PinHash = ComputePinHash(trimmedInput);
+                    SavePackage(pkg);
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
         }
 
         public static bool HasPinConfigured()
@@ -76,6 +134,7 @@ namespace ImeiStudio.Services
 
         private static EmbeddedPackage? _currentPackage;
         private static readonly object _syncLock = new();
+        private static readonly HashSet<string> _registeredCleanupPaths = new(StringComparer.OrdinalIgnoreCase);
         private static string? _cachedExePath;
 
         public static string GetExecutablePath()
@@ -122,12 +181,15 @@ namespace ImeiStudio.Services
                     try { File.Delete(tmpPath); } catch { }
                 }
 
-                // Ayrıca dizindeki eski remofix*.tmp dosyalarını da temizle
-                foreach (var f in Directory.GetFiles(dir, "*.tmp"))
+                // Ayrıca dizindeki eski remofix*.tmp, *.old.*.tmp ve *.new dosyalarını temizle
+                foreach (var pattern in new[] { "*.tmp", "*.new" })
                 {
-                    if (Path.GetFileName(f).StartsWith("Remofix", StringComparison.OrdinalIgnoreCase))
+                    foreach (var f in Directory.GetFiles(dir, pattern))
                     {
-                        try { File.Delete(f); } catch { }
+                        if (Path.GetFileName(f).StartsWith("Remofix", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
                     }
                 }
             }
@@ -205,88 +267,118 @@ namespace ImeiStudio.Services
             return null;
         }
 
-        public static void SavePackage(EmbeddedPackage package)
+        public static bool SavePackage(EmbeddedPackage package)
         {
             lock (_syncLock)
             {
                 _currentPackage = package;
                 package.UpdatedAt = DateTime.UtcNow;
 
+                string exePath = GetExecutablePath();
+                if (!File.Exists(exePath)) return false;
+
+                string newPath = exePath + ".new";
+                string oldPath = $"{exePath}.old.{Environment.ProcessId}.tmp";
+                if (File.Exists(oldPath))
+                {
+                    oldPath = $"{exePath}.old.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                }
+
                 try
                 {
-                    string exePath = GetExecutablePath();
-                    if (!File.Exists(exePath)) return;
-
                     string json = JsonSerializer.Serialize(package);
                     byte[] payloadBytes = Encoding.UTF8.GetBytes(json);
 
                     long footerSize = MagicFooter.Length + 4 + MagicTag.Length;
                     long baseLength = GetBaseExeLength(exePath, footerSize);
 
-                    string tmpPath = exePath + ".tmp";
+                    // Güvenlik doğrulaması: Taban PE / bundle boyutu makul sınırın altında olamaz
+                    if (baseLength <= 65536)
+                    {
+                        Debug.WriteLine($"EmbeddedStorageService Save Aborted: Invalid baseLength={baseLength}");
+                        return false;
+                    }
 
-                    // Çalışan exe kilitli mi kontrol et
-                    bool canWriteDirectly = false;
+                    // 1. Önce geçici .new dosyasına eksiksiz yaz ve diske flush et
+                    if (File.Exists(newPath))
+                    {
+                        try { File.Delete(newPath); } catch { }
+                    }
+
+                    using (var src = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var dst = new FileStream(newPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] buffer = new byte[81920];
+                        long remaining = baseLength;
+                        while (remaining > 0)
+                        {
+                            int toRead = (int)Math.Min(buffer.Length, remaining);
+                            int read = src.Read(buffer, 0, toRead);
+                            if (read <= 0) break;
+                            dst.Write(buffer, 0, read);
+                            remaining -= read;
+                        }
+
+                        if (remaining != 0)
+                        {
+                            throw new IOException("Temel uygulama dosyası eksiksiz kopyalanamadı.");
+                        }
+
+                        dst.Write(payloadBytes, 0, payloadBytes.Length);
+                        dst.Write(MagicFooter, 0, MagicFooter.Length);
+                        dst.Write(BitConverter.GetBytes(payloadBytes.Length), 0, 4);
+                        dst.Write(MagicTag, 0, MagicTag.Length);
+                        dst.Flush(true);
+                    }
+
+                    // 2. Yazılan .new dosyasının boyutunu ve okunabilirliğini doğrula
+                    long expectedLen = baseLength + payloadBytes.Length + footerSize;
+                    if (new FileInfo(newPath).Length != expectedLen || ReadPackageFromExe(newPath) == null)
+                    {
+                        try { File.Delete(newPath); } catch { }
+                        return false;
+                    }
+
+                    // 3. Atomik değişim (doğrudan veya kilitli çalışan exe üzerinden rollback korumalı)
                     try
                     {
-                        using var test = new FileStream(exePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
-                        canWriteDirectly = true;
+                        File.Move(newPath, exePath, overwrite: true);
+                        return true;
                     }
-                    catch
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                     {
-                        canWriteDirectly = false;
-                    }
-
-                    if (!canWriteDirectly)
-                    {
-                        // 1. Kilitli exe dosyasını .tmp olarak yeniden adlandır (Windows buna izin verir)
-                        if (File.Exists(tmpPath))
+                        File.Move(exePath, oldPath);
+                        try
                         {
-                            try { File.Delete(tmpPath); } catch { }
+                            File.Move(newPath, exePath);
                         }
-                        File.Move(exePath, tmpPath);
-
-                        // 2. Orijinal exePath konumuna yeni Remofix.exe oluştur
-                        using (var src = new FileStream(tmpPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                        using (var dst = new FileStream(exePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                        catch
                         {
-                            // Sadece temel PE dosyasını kopyala (varsa eski overlay hariç)
-                            byte[] buffer = new byte[81920];
-                            long remaining = baseLength;
-                            while (remaining > 0)
+                            // Rollback: Eski çalışan dosyayı mutlaka yerine geri al
+                            try
                             {
-                                int toRead = (int)Math.Min(buffer.Length, remaining);
-                                int read = src.Read(buffer, 0, toRead);
-                                if (read <= 0) break;
-                                dst.Write(buffer, 0, read);
-                                remaining -= read;
+                                if (!File.Exists(exePath) && File.Exists(oldPath))
+                                {
+                                    File.Move(oldPath, exePath);
+                                }
                             }
-
-                            // Yeni veriyi ve ayak izini yaz
-                            dst.Write(payloadBytes, 0, payloadBytes.Length);
-                            dst.Write(MagicFooter, 0, MagicFooter.Length);
-                            dst.Write(BitConverter.GetBytes(payloadBytes.Length), 0, 4);
-                            dst.Write(MagicTag, 0, MagicTag.Length);
+                            catch { }
+                            throw;
                         }
 
-                        // Çıkışta .tmp dosyasını otomatik silecek küçük arka plan komutu hazırla
-                        RegisterExitCleaner(tmpPath);
-                    }
-                    else
-                    {
-                        // Doğrudan yazma imkanı varsa (oturum içi 2. ve sonraki kayıtlar)
-                        using var fs = new FileStream(exePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
-                        fs.SetLength(baseLength); // Eski eki buda
-                        fs.Seek(baseLength, SeekOrigin.Begin);
-                        fs.Write(payloadBytes, 0, payloadBytes.Length);
-                        fs.Write(MagicFooter, 0, MagicFooter.Length);
-                        fs.Write(BitConverter.GetBytes(payloadBytes.Length), 0, 4);
-                        fs.Write(MagicTag, 0, MagicTag.Length);
+                        RegisterExitCleaner(oldPath);
+                        return true;
                     }
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"EmbeddedStorageService Save Error: {ex.Message}");
+                    try
+                    {
+                        if (File.Exists(newPath)) File.Delete(newPath);
+                    }
+                    catch { }
+                    return false;
                 }
             }
         }
@@ -327,18 +419,31 @@ namespace ImeiStudio.Services
 
         private static void RegisterExitCleaner(string tmpPath)
         {
+            if (string.IsNullOrEmpty(tmpPath) || !_registeredCleanupPaths.Add(tmpPath))
+            {
+                return;
+            }
+
             AppDomain.CurrentDomain.ProcessExit += (s, e) =>
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo
+                    var psi = new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c ping 127.0.0.1 -n 2 > nul & del /f /q \"{tmpPath}\"",
+                        FileName = "powershell.exe",
                         CreateNoWindow = true,
                         UseShellExecute = false,
                         WindowStyle = ProcessWindowStyle.Hidden
-                    });
+                    };
+                    psi.ArgumentList.Add("-NoProfile");
+                    psi.ArgumentList.Add("-NonInteractive");
+                    psi.ArgumentList.Add("-WindowStyle");
+                    psi.ArgumentList.Add("Hidden");
+                    psi.ArgumentList.Add("-Command");
+                    psi.ArgumentList.Add("Start-Sleep -Seconds 2; Remove-Item -LiteralPath $args[0] -Force -ErrorAction SilentlyContinue");
+                    psi.ArgumentList.Add(tmpPath);
+
+                    Process.Start(psi);
                 }
                 catch { }
             };
@@ -376,14 +481,11 @@ namespace ImeiStudio.Services
 
                 if (vaultData != null)
                 {
-                    // Taşındıktan sonra AppData/Remofix klasörünü temizle
+                    // Yalnızca eski taşınan dosyaları temizle; GoogleDriveAuth klasörüne asla dokunma
                     try
                     {
-                        string appDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Remofix");
-                        if (Directory.Exists(appDataDir))
-                        {
-                            Directory.Delete(appDataDir, true);
-                        }
+                        if (File.Exists(appDataVault)) File.Delete(appDataVault);
+                        if (File.Exists(appDataTheme)) File.Delete(appDataTheme);
                     }
                     catch { }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -16,18 +17,35 @@ namespace ImeiStudio
         private readonly MainViewModel _vm;
         public bool WasVaultRestored { get; private set; } = false;
         private bool _isDriveConnected = false;
+        private bool _isInitializing = true;
+        private CancellationTokenSource? _signInCts;
 
         public VaultBackupDialog(MainViewModel vm)
         {
             _vm = vm ?? throw new ArgumentNullException(nameof(vm));
             InitializeComponent();
-            RefreshBackupList();
-            Loaded += async (s, e) => await InitDriveStateAsync();
+            txtBackupPath.Text = $"Konum: {VaultBackupService.BackupDirectory}";
+            Loaded += async (s, e) =>
+            {
+                await RefreshBackupListAsync();
+                await InitDriveStateAsync();
+            };
+            Closed += (s, e) =>
+            {
+                try { _signInCts?.Cancel(); } catch { }
+                _signInCts?.Dispose();
+                _signInCts = null;
+            };
         }
 
-        private void RefreshBackupList()
+        private async Task RefreshBackupListAsync()
         {
-            var backups = VaultBackupService.GetAvailableBackups();
+            txtBackupStats.Text = "Yedekler taranıyor...";
+            btnRestoreSelected.IsEnabled = false;
+            btnRestoreSelected.Content = "🔄 Bu Yedeği Geri Yükle";
+            txtSelectedSummary.Text = "Geri yüklemek istediğiniz yedeği listeden seçin.";
+
+            var backups = await Task.Run(() => VaultBackupService.GetAvailableBackups());
             dgBackups.ItemsSource = backups;
 
             txtBackupStats.Text = backups.Count > 0
@@ -35,16 +53,21 @@ namespace ImeiStudio
                 : "Henüz oluşturulmuş bir kasa yedeği bulunmuyor.";
 
             txtBackupPath.Text = $"Konum: {VaultBackupService.BackupDirectory}";
-            btnRestoreSelected.IsEnabled = false;
-            btnRestoreSelected.Content = "🔄 Bu Yedeği Geri Yükle";
-            txtSelectedSummary.Text = "Geri yüklemek istediğiniz yedeği listeden seçin.";
         }
 
         #region Google Drive Integration
         private async Task InitDriveStateAsync()
         {
-            var pkg = EmbeddedStorageService.LoadPackage();
-            chkDriveAutoUpload.IsChecked = pkg.GoogleDriveAutoUpload;
+            _isInitializing = true;
+            try
+            {
+                var pkg = EmbeddedStorageService.LoadPackage();
+                chkDriveAutoUpload.IsChecked = pkg.GoogleDriveAutoUpload;
+            }
+            finally
+            {
+                _isInitializing = false;
+            }
 
             await UpdateDriveStatusUiAsync();
         }
@@ -98,9 +121,12 @@ namespace ImeiStudio
             btnDriveConnect.IsEnabled = false;
             btnDriveConnect.Content = "Giriş Bekleniyor...";
 
+            _signInCts?.Dispose();
+            _signInCts = new CancellationTokenSource();
+
             try
             {
-                var (success, email, error) = await GoogleDriveSyncService.SignInAsync();
+                var (success, email, error) = await GoogleDriveSyncService.SignInAsync(_signInCts.Token);
                 if (success)
                 {
                     await UpdateDriveStatusUiAsync();
@@ -139,19 +165,20 @@ namespace ImeiStudio
             }
         }
 
-        private void BtnDriveBrowseCloud_Click(object sender, RoutedEventArgs e)
+        private async void BtnDriveBrowseCloud_Click(object sender, RoutedEventArgs e)
         {
             var dlg = new CloudBackupsDialog(_vm) { Owner = this };
             dlg.ShowDialog();
             if (dlg.WasRestored)
             {
                 WasVaultRestored = true;
-                RefreshBackupList();
+                await RefreshBackupListAsync();
             }
         }
 
         private void ChkDriveAutoUpload_Changed(object sender, RoutedEventArgs e)
         {
+            if (_isInitializing) return;
             var pkg = EmbeddedStorageService.LoadPackage();
             pkg.GoogleDriveAutoUpload = chkDriveAutoUpload.IsChecked == true;
             EmbeddedStorageService.SavePackage(pkg);
@@ -176,7 +203,7 @@ namespace ImeiStudio
             }
         }
 
-        private void BtnCreateManualBackup_Click(object sender, RoutedEventArgs e)
+        private async void BtnCreateManualBackup_Click(object sender, RoutedEventArgs e)
         {
             if (EmbeddedStorageService.HasPinConfigured() && string.IsNullOrEmpty(EmbeddedStorageService.CurrentSessionPin))
             {
@@ -192,7 +219,7 @@ namespace ImeiStudio
             string? path = _vm.CreateManualBackup();
             if (path != null)
             {
-                RefreshBackupList();
+                await RefreshBackupListAsync();
             }
         }
 
@@ -210,7 +237,7 @@ namespace ImeiStudio
             catch { }
         }
 
-        private void BtnBrowseBackupFile_Click(object sender, RoutedEventArgs e)
+        private async void BtnBrowseBackupFile_Click(object sender, RoutedEventArgs e)
         {
             var dlg = new OpenFileDialog
             {
@@ -221,19 +248,19 @@ namespace ImeiStudio
 
             if (dlg.ShowDialog() == true)
             {
-                ConfirmAndRestoreFile(dlg.FileName);
+                await ConfirmAndRestoreFileAsync(dlg.FileName);
             }
         }
 
-        private void BtnRestoreSelected_Click(object sender, RoutedEventArgs e)
+        private async void BtnRestoreSelected_Click(object sender, RoutedEventArgs e)
         {
             if (dgBackups.SelectedItem is VaultBackupInfo selected && selected.IsValid)
             {
-                ConfirmAndRestoreFile(selected.FilePath);
+                await ConfirmAndRestoreFileAsync(selected.FilePath);
             }
         }
 
-        private void ConfirmAndRestoreFile(string backupPath)
+        private async Task ConfirmAndRestoreFileAsync(string backupPath)
         {
             var info = VaultBackupService.InspectBackupFile(backupPath);
             if (info == null || !info.IsValid)
@@ -293,7 +320,7 @@ namespace ImeiStudio
                 if (success)
                 {
                     WasVaultRestored = true;
-                    RefreshBackupList();
+                    await RefreshBackupListAsync();
                     MessageBox.Show(
                         $"{info.TotalRecords} adet IMEI kaydı başarıyla geri yüklendi.",
                         "Geri Yükleme Tamamlandı",

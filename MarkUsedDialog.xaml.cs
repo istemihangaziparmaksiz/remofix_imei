@@ -60,9 +60,8 @@ namespace ImeiStudio
 
         private void BtnQuickCopy_Click(object sender, RoutedEventArgs e)
         {
-            if (!string.IsNullOrEmpty(_copyPayload))
+            if (!string.IsNullOrEmpty(_copyPayload) && ImeiStudio.ViewModels.MainViewModel.TrySetClipboardText(_copyPayload))
             {
-                Clipboard.SetText(_copyPayload);
                 btnQuickCopy.Content = "✓ Kopyalandı";
             }
         }

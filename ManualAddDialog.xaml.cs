@@ -34,7 +34,15 @@ namespace ImeiStudio
             }
             else if (digits.Length == 15)
             {
-                txtLuhnPreview.Text = $"Tam IMEI: {digits} (15 Hane)";
+                if (LuhnHelper.IsValidImei(digits))
+                {
+                    txtLuhnPreview.Text = $"Tam IMEI: {digits} (Luhn Geçerli ✓)";
+                }
+                else
+                {
+                    int expected = LuhnHelper.CalculateCheckDigit(digits.Substring(0, 14));
+                    txtLuhnPreview.Text = $"Geçersiz kontrol hanesi! Beklenen son hane: {expected}";
+                }
             }
             else
             {
@@ -44,6 +52,7 @@ namespace ImeiStudio
 
         private void BtnSave_Click(object sender, RoutedEventArgs e)
         {
+            txtError.Visibility = Visibility.Collapsed;
             string digits = Regex.Replace(txtImeiInput.Text ?? "", @"\D", "");
             if (digits.Length == 14)
             {
@@ -54,6 +63,14 @@ namespace ImeiStudio
             if (digits.Length != 15)
             {
                 txtError.Text = "Lütfen geçerli bir 14 veya 15 haneli IMEI numarası giriniz.";
+                txtError.Visibility = Visibility.Visible;
+                return;
+            }
+
+            if (!LuhnHelper.IsValidImei(digits))
+            {
+                int expected = LuhnHelper.CalculateCheckDigit(digits.Substring(0, 14));
+                txtError.Text = $"IMEI Luhn kontrol basamağı geçersiz. 15. hane '{expected}' olmalıdır.";
                 txtError.Visibility = Visibility.Visible;
                 return;
             }
