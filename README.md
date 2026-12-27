@@ -1,5 +1,7 @@
 # Remofix IMEI
 
+🌐 **Resmi Web Sitesi:** [istemihan.com.tr](https://istemihan.com.tr) · **Projeler:** [istemihan.com.tr/projeler](https://istemihan.com.tr/projeler)
+
 BTK / e-Devlet servisleri üzerinden tekli ve toplu IMEI sorgulaması yapmak, dönen sonuçları yerel kasa içinde arşivlemek ve takip etmek için geliştirilmiş bağımsız bir Windows masaüstü aracıdır.
 
 Saha teknisyenleri ve telefon servisleri için tekrarlayan sorgulama süreçlerini hızlandırmak ve IMEI kayıtlarını harici bir sunucuya veya veritabanına ihtiyaç duymadan güvenle saklamak amacıyla tasarlanmıştır.
@@ -71,6 +73,14 @@ dotnet publish -c Release -r source -r win-x64 --self-contained true -p:PublishS
 
 ### Güvenlik & Gizlilik
 Uygulama sorgulanan hiçbir veriyi geliştirici sunucusuna veya üçüncü taraf API'lere göndermez. Tüm sorgular doğrudan istemci makineden resmi e-Devlet kapısına iletilir ve yerel olarak depolanır.
+
+---
+
+### Web Sitesi & İletişim
+
+- **Resmi Web Sitesi:** [istemihan.com.tr — ISTMHN Lab](https://istemihan.com.tr)
+- **Diğer Yazılım & Araçlar:** [istemihan.com.tr/projeler](https://istemihan.com.tr/projeler)
+- **Doğrulanmış Müşteri Referansları:** [istemihan.com.tr/referanslar](https://istemihan.com.tr/referanslar)
 
 ---
 
